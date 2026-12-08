@@ -3,6 +3,7 @@
 import { Check, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
+import { RubricChecklist } from "./RubricChecklist";
 import type { ObjectiveReport } from "@/lib/learning-api";
 
 import { formatAbsolute, formatRelative, type Translate } from "./format";
@@ -19,9 +20,11 @@ import { formatAbsolute, formatRelative, type Translate } from "./format";
 export function ObjectiveDetail({
   report,
   zh,
+  showRubric = true,
 }: {
   report: ObjectiveReport;
   zh: boolean;
+  showRubric?: boolean;
 }) {
   const { t } = useTranslation();
   const qualitative = report.gate === "qualitative";
@@ -29,7 +32,7 @@ export function ObjectiveDetail({
   const evidenceCount = report.evidence_count ?? evidence.length;
   return (
     <div className="mt-1 mb-2 ml-5 space-y-3 border-l border-[var(--border)] pl-3">
-      <GateBar report={report} />
+      {showRubric && (report.rubric ? <RubricChecklist rubric={report.rubric} /> : <GateBar report={report} />)}
 
       {report.review && (
         <Row label={t("Spaced review")}>

@@ -321,7 +321,7 @@ async def bind_question(store, progress, question, config=None):
     await bind_questions(store, progress, [question], config)
 
 
-async def bind_questions(store, progress, questions, config=None):
+async def bind_questions(store, progress, questions, config=None, *, is_review: bool = False):
     """One bounded source check for up to four exact contracts, with shared images."""
     from deeptutor.learning.lesson_evidence import validate_evidence
 
@@ -361,9 +361,9 @@ async def bind_questions(store, progress, questions, config=None):
             continue
         # A source-grounded question that restates a correct answer is not fresh
         # evidence; refuse it before spending the source check on it.
-        if prior_correct is None:
-            prior_correct = _prior_correct_questions(store, progress.book_id)
-        if progress.current_stage != "review":
+        if not is_review:
+            if prior_correct is None:
+                prior_correct = _prior_correct_questions(store, progress.book_id)
             _refuse_restatement(question, prior_correct)
         sources = [
             {

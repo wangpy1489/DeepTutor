@@ -1894,7 +1894,7 @@ export const ChatMessageList = memo(function ChatMessageList({
   sessionId?: string | null;
   language?: string;
   onCopyAssistantMessage: CopyHandler;
-  onRegenerateMessage: () => void;
+  onRegenerateMessage?: () => void;
   /** True when the last turn failed (not cancelled) and streaming has
    *  stopped. Drives the Resend affordance on the trailing assistant. */
   canResendLastTurn?: boolean;
@@ -2281,7 +2281,7 @@ export const ChatMessageList = memo(function ChatMessageList({
             ?.retryable,
         );
         const isLastAssistant = i === lastRenderedAssistantIndex;
-        const showRegenerate =
+        const showRegenerate = onRegenerateMessage &&
           !isStreaming &&
           isLastAssistant &&
           Boolean(pairedUserMessage) &&
@@ -2376,7 +2376,7 @@ export const ChatMessageList = memo(function ChatMessageList({
                   {showRegenerate ? (
                     <button
                       type="button"
-                      onClick={() => onRegenerateMessage()}
+                      onClick={() => onRegenerateMessage?.()}
                       className="shrink-0 rounded-md px-2 py-1 text-[11.5px] font-medium text-[var(--destructive)] hover:bg-[var(--destructive)]/10"
                     >
                       {t("Retry")}
@@ -2443,7 +2443,7 @@ export const ChatMessageList = memo(function ChatMessageList({
                       <RoughActionButton
                         icon={RefreshCcw}
                         label={t("Regenerate")}
-                        onClick={() => onRegenerateMessage()}
+                        onClick={() => onRegenerateMessage?.()}
                       />
                     ) : showResend ? (
                       <RoughActionButton

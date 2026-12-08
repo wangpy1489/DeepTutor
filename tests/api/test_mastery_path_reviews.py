@@ -24,7 +24,7 @@ def test_review_queue_only_exposes_mastered_objectives():
     progress.modules = [
         LearningModule(id="m1", name="Module", order=0, knowledge_points=[mastered, learning])
     ]
-    progress.mastery_levels[mastered.id] = 0.95
+    progress.legacy_cleared_objectives[mastered.id] = True
     now = time.time()
     progress.review_queue = [
         ReviewTask(

@@ -105,7 +105,7 @@ def test_initial_incomplete_answers_never_open_the_gate(service):
 
 def test_a_real_error_before_the_pass_keeps_the_objective_below_its_gate(service):
     progress = _progress()
-    for quality in (1, 1, 0, 1):
+    for quality in (1, 0, 1):
         _grade(service, progress, quality)
     assert progress.mastery_levels["kp"] < 0.9
     assert not is_mastered(progress, _kp(progress))
@@ -123,7 +123,7 @@ def test_assisted_answers_cannot_earn_the_pass(service):
 # ── after a pass: recent quality is reported, the pass is kept ────────────
 
 
-def test_reported_sequence_keeps_the_pass_earned_after_attempt_six(service):
+def test_reported_sequence_keeps_the_pass_earned_after_attempt_five(service):
     progress = _progress()
     levels, passed = [], []
     for quality in REPORTED:
@@ -135,8 +135,8 @@ def test_reported_sequence_keeps_the_pass_earned_after_attempt_six(service):
     assert levels[5] == pytest.approx(0.9125)
     assert levels[6] == pytest.approx(0.8125)
     assert levels[-1] == pytest.approx(0.7125)
-    # ... but the pass earned at attempt 6 is not revoked by later partials.
-    assert passed == [False] * 5 + [True] * 8
+    # ... but the pass earned at attempt 5 is not revoked by later partials.
+    assert passed == [False] * 4 + [True] * 9
     step = next_objective(progress, now=0)
     assert step.knowledge_point_id != "kp" or step.action == "review"
     # Partials after the pass still reach the review schedule.
@@ -168,7 +168,7 @@ def test_passed_objective_with_failed_review_stays_reviewable(service):
 
 def test_voiding_the_passing_evidence_removes_the_pass(service):
     progress = _progress()
-    for _ in range(3):
+    for _ in range(2):
         _grade(service, progress, 1)
     assert is_assessed_mastered(progress, _kp(progress))
     progress.quiz_attempts[-1].voided = True

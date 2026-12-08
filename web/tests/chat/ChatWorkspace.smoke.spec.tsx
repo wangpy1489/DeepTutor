@@ -290,6 +290,8 @@ function emptyChatState(): ChatState {
     llmSelection: null,
     masteryPathId: null,
     masterySessionMode: null,
+    masteryModuleId: null,
+    masteryReviewTargetId: null,
     noteDocumentId: null,
     createTarget: null,
     workspaceId: null,

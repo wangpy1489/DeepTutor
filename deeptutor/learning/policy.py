@@ -25,11 +25,14 @@ from deeptutor.learning.mastery import compute_mastery
 from deeptutor.learning.models import (
     KnowledgePoint,
     KnowledgeType,
+    LearningModule,
     LearningProgress,
+    MasteryInteraction,
     RepetitionState,
     ReviewTask,
 )
 from deeptutor.learning.pending import PublicPendingQuestion, public_pending_question
+from deeptutor.learning.rubric import QUALITATIVE_TYPES, evaluate_rubric, visual_achievements
 
 # Quantitative gate for objective knowledge types: the learner must reach this
 # mastery (recency-weighted accuracy; see ``mastery.compute_mastery``) before
@@ -38,13 +41,6 @@ QUANTITATIVE_GATE: dict[KnowledgeType, float] = {
     KnowledgeType.MEMORY: 0.9,
     KnowledgeType.PROCEDURE: 0.9,
 }
-
-# CONCEPT / DESIGN are gated qualitatively — a Feynman-style explanation judged
-# by the tutor via ``mastery_assess`` — rather than by string-graded accuracy,
-# because there is rarely a single canonical right answer to match against.
-QUALITATIVE_TYPES: frozenset[KnowledgeType] = frozenset(
-    {KnowledgeType.CONCEPT, KnowledgeType.DESIGN}
-)
 
 # Display mastery a qualitative pass maps to, so the map's colours agree with
 # the gate even though qualitative mastery is a boolean, not a score. (The
@@ -105,39 +101,31 @@ def gate_was_cleared(progress: LearningProgress, kp: KnowledgePoint) -> bool:
     threshold = gate_threshold(kp.type)
     outcomes = independent_outcomes(progress, kp.id)
     return any(
-        compute_mastery(outcomes[:count]) >= threshold for count in range(1, len(outcomes) + 1)
+        compute_mastery(outcomes[max(0, count - 5) : count]) >= threshold
+        for count in range(3, len(outcomes) + 1)
     )
+
+
+def preserve_legacy_mastery(progress: LearningProgress) -> None:
+    """Capture the old quantitative passes before new evidence can change them."""
+    if "quantitative_pass_streak" in progress.model_fields_set:
+        return
+    progress.legacy_cleared_objectives = {
+        kp.id: True
+        for module in progress.modules
+        for kp in module.knowledge_points
+        if kp.type in QUANTITATIVE_GATE
+        and set(kp.required_visual_tasks).issubset(visual_achievements(progress, kp.id))
+        and (
+            progress.mastery_levels.get(kp.id, 0.0) >= gate_threshold(kp.type)
+            or gate_was_cleared(progress, kp)
+        )
+    }
 
 
 def is_assessed_mastered(progress: LearningProgress, kp: KnowledgePoint) -> bool:
-    """Whether ``kp`` clears its mastery gate.
-
-    * MEMORY / PROCEDURE: recency-weighted accuracy ≥ the type's threshold,
-      now or at any earlier point of its independent attempt history.
-    * CONCEPT / DESIGN: a recorded qualitative pass (``mastery_assess``).
-    """
-    if not set(kp.required_visual_tasks).issubset(visual_achievements(progress, kp.id)):
-        return False
-    if kp.type in QUALITATIVE_TYPES:
-        return bool(progress.qualitative_mastery.get(kp.id, False))
-    return progress.mastery_levels.get(kp.id, 0.0) >= gate_threshold(kp.type) or gate_was_cleared(
-        progress, kp
-    )
-
-
-def visual_achievements(progress: LearningProgress, kp_id: str) -> list[str]:
-    """Independent source-verified visual tasks, separate from generic text scores."""
-    return sorted(
-        {
-            event.visual_context["task"]
-            for event in progress.learning_evidence
-            if event.knowledge_point_id == kp_id
-            and event.result == "correct"
-            and event.visual_context.get("task")
-            and event.visual_context.get("key_status") == "verified"
-            and not event.hints_used
-        }
-    )
+    """Whether ``kp`` meets its assessed Mastery Rubric."""
+    return evaluate_rubric(progress, kp).assessed_mastered
 
 
 def learning_stage(progress: LearningProgress, kp_id: str) -> str:
@@ -173,11 +161,7 @@ def learning_stage(progress: LearningProgress, kp_id: str) -> str:
 def mastery_source(progress: LearningProgress, kp: KnowledgePoint) -> str:
     """Return ``system`` or ``learner`` provenance for a cleared waypoint."""
 
-    if is_assessed_mastered(progress, kp):
-        return "system"
-    if kp.id in progress.learner_mastery_overrides:
-        return "learner"
-    return ""
+    return evaluate_rubric(progress, kp).mastery_source
 
 
 def is_mastered(progress: LearningProgress, kp: KnowledgePoint) -> bool:
@@ -188,7 +172,7 @@ def is_mastered(progress: LearningProgress, kp: KnowledgePoint) -> bool:
     route, but every public report exposes that different provenance.
     """
 
-    return bool(mastery_source(progress, kp))
+    return evaluate_rubric(progress, kp).mastered
 
 
 def display_mastery(progress: LearningProgress, kp: KnowledgePoint) -> float:
@@ -311,11 +295,96 @@ def gate_kind(kp: KnowledgePoint) -> str:
     return "qualitative" if kp.type in QUALITATIVE_TYPES else "quantitative"
 
 
+def chapter_unlock_state(progress: LearningProgress) -> dict[str, dict]:
+    states = {}
+    blocker: LearningModule | None = None
+    for chapter in sorted(progress.modules, key=lambda chapter: chapter.order):
+        mastered = sum(is_mastered(progress, kp) for kp in chapter.knowledge_points)
+        total = len(chapter.knowledge_points)
+        complete = mastered == total
+        locked_by = blocker if not complete else None
+        states[chapter.id] = {
+            "unlock_status": "mastered" if complete else "locked" if locked_by else "unlocked",
+            "blocking_chapter_id": locked_by.id if locked_by else "",
+            "blocking_chapter_name": locked_by.name if locked_by else "",
+            "mastered": mastered,
+            "total": total,
+            "progress_pct": round(100 * mastered / total) if total else 0,
+        }
+        if not complete and blocker is None:
+            blocker = chapter
+    return states
+
+
+def kp_unlock_state(progress: LearningProgress, module_id: str) -> dict[str, dict]:
+    chapter = next((chapter for chapter in progress.modules if chapter.id == module_id), None)
+    if chapter is None:
+        return {}
+    points = {kp.id: kp for module in progress.modules for kp in module.knowledge_points}
+    mastered = {kp_id for kp_id, kp in points.items() if is_mastered(progress, kp)}
+    chapter_state = chapter_unlock_state(progress)[module_id]
+    blocking_chapter = chapter_state["blocking_chapter_id"]
+    states = {}
+    previous_unmastered = None
+    for kp in chapter.knowledge_points:
+        if kp.id in mastered:
+            states[kp.id] = {
+                "unlock_status": "mastered",
+                "blocking_kp_id": "",
+                "blocking_kp_name": "",
+            }
+            continue
+        prerequisite = next(
+            (points[dep] for dep in kp.prerequisite_ids if dep in points and dep not in mastered),
+            None,
+        )
+        blocker = previous_unmastered or prerequisite
+        states[kp.id] = {
+            "unlock_status": "locked" if blocker or blocking_chapter else "unlocked",
+            "blocking_kp_id": blocker.id if blocker else "",
+            "blocking_kp_name": blocker.name if blocker else "",
+        }
+        if previous_unmastered is None:
+            previous_unmastered = kp
+    return states
+
+
+def _study_step(
+    progress: LearningProgress, chapter: LearningModule, kp: KnowledgePoint
+) -> NextStep:
+    status = objective_status(progress, kp)
+    gate = gate_kind(kp)
+    if status == "new":
+        teach_first = (
+            progress.learner_profile and progress.learner_profile.teaching_strategy == "teach_first"
+        )
+        action = "teach" if teach_first else "probe"
+    else:
+        action = "assess" if gate == "qualitative" else "practice"
+    return NextStep(
+        action=action,
+        module_id=chapter.id,
+        module_name=chapter.name,
+        knowledge_point_id=kp.id,
+        knowledge_point_name=kp.name,
+        knowledge_point_type=kp.type.value,
+        status=status,
+        gate=gate,
+        mastery=display_mastery(progress, kp),
+        threshold=gate_threshold(kp.type),
+        reason=evaluate_rubric(progress, kp).summary_key,
+    )
+
+
 def next_objective(
     progress: LearningProgress,
     *,
     now: float | None = None,
     pending_session_id: str = "",
+    scope_mode: str | None = None,
+    scope_module_id: str | None = None,
+    review_target_kp_id: str | None = None,
+    active_interaction: MasteryInteraction | None = None,
 ) -> NextStep:
     """Decide the next thing to work on. Order of precedence:
 
@@ -325,7 +394,37 @@ def next_objective(
        the cursor — mastered objectives are skipped);
     4. otherwise the path is complete.
     """
+    if scope_mode == "outline":
+        return NextStep(action="outline")
+    scoped_study = scope_mode == "study" and bool(scope_module_id)
+    scoped_review = scope_mode == "review"
+    chapter = None
+    if scoped_study:
+        chapter = next(
+            (module for module in progress.modules if module.id == scope_module_id), None
+        )
+        state = chapter_unlock_state(progress).get(scope_module_id)
+        if chapter is None or state["unlock_status"] == "locked":
+            return NextStep(
+                action="locked",
+                module_id=scope_module_id,
+                reason=state["blocking_chapter_name"] if state else "Unknown Chapter",
+            )
     pending = progress.pending_question
+    if scoped_study or scoped_review:
+        pending = None
+        if active_interaction and active_interaction.session_id == pending_session_id:
+            question = active_interaction.question
+            inside_chapter = chapter and question.knowledge_point_id in {
+                kp.id for kp in chapter.knowledge_points
+            }
+            active_review = scoped_review and review_target_kp_id in (
+                None,
+                "",
+                question.knowledge_point_id,
+            )
+            if inside_chapter or active_review:
+                pending = question
     if pending is not None:
         kp, module_id, module_name = find_knowledge_point(progress, pending.knowledge_point_id)
         return NextStep(
@@ -345,12 +444,47 @@ def next_objective(
             session_id=str(pending_session_id or ""),
         )
 
+    if chapter is not None:
+        states = kp_unlock_state(progress, chapter.id)
+        for kp in chapter.knowledge_points:
+            state = states[kp.id]
+            if state["unlock_status"] == "unlocked":
+                return _study_step(progress, chapter, kp)
+            if state["unlock_status"] == "locked":
+                return NextStep(
+                    action="locked",
+                    module_id=chapter.id,
+                    knowledge_point_id=kp.id,
+                    reason=state["blocking_kp_name"],
+                )
+        return NextStep(action="chapter_complete", module_id=chapter.id, module_name=chapter.name)
+
     deferred_ids = set(progress.deferred_objectives)
     due = [
         task
         for task in due_reviews(progress, now=now)
-        if task.knowledge_point_id not in deferred_ids
+        if scoped_review or task.knowledge_point_id not in deferred_ids
     ]
+    if scoped_review and review_target_kp_id:
+        kp, module_id, module_name = find_knowledge_point(progress, review_target_kp_id)
+        if kp is None or not is_mastered(progress, kp):
+            return NextStep(action="locked", reason="Review requires a mastered KnowledgePoint.")
+        task = next(
+            (task for task in reviewable_tasks(progress) if task.knowledge_point_id == kp.id),
+            None,
+        )
+        return NextStep(
+            action="review",
+            module_id=module_id,
+            module_name=module_name,
+            knowledge_point_id=kp.id,
+            knowledge_point_name=kp.name,
+            knowledge_point_type=kp.type.value,
+            status="mastered",
+            gate=gate_kind(kp),
+            mastery=display_mastery(progress, kp),
+            forgetting_risk=task.forgetting_risk if task else 0.0,
+        )
     if due:
         kp, module_id, module_name = find_knowledge_point(progress, due[0].knowledge_point_id)
         if kp is not None:
@@ -370,45 +504,15 @@ def next_objective(
                 forgetting_risk=task.forgetting_risk,
             )
 
+    if scoped_review:
+        return NextStep(action="review_complete", reason="No reviews are due.")
+
     deferred_fallback: NextStep | None = None
     for module in sorted(progress.modules, key=lambda m: m.order):
         for kp in module.knowledge_points:
             if is_mastered(progress, kp):
                 continue
-            status = objective_status(progress, kp)
-            gate = gate_kind(kp)
-            if status == "new":
-                action = (
-                    "teach"
-                    if progress.learner_profile is not None
-                    and progress.learner_profile.teaching_strategy == "teach_first"
-                    else "probe"
-                )
-            elif gate == "qualitative":
-                action = "assess"
-            else:
-                action = "practice"
-            step = NextStep(
-                action=action,
-                module_id=module.id,
-                module_name=module.name,
-                knowledge_point_id=kp.id,
-                knowledge_point_name=kp.name,
-                knowledge_point_type=kp.type.value,
-                status=status,
-                gate=gate,
-                mastery=display_mastery(progress, kp),
-                threshold=gate_threshold(kp.type),
-                reason=(
-                    (
-                        "Untouched objective — teach before assessing, as the learner requested."
-                        if action == "teach"
-                        else "Untouched objective — probe first to let the learner test out."
-                    )
-                    if status == "new"
-                    else "Objective is below its mastery gate; keep working it until it clears."
-                ),
-            )
+            step = _study_step(progress, module, kp)
             if kp.id in deferred_ids:
                 if deferred_fallback is None:
                     deferred_fallback = step
@@ -426,15 +530,14 @@ def map_summary(progress: LearningProgress, *, now: float | None = None) -> dict
     ``mastery_status`` tool and the dashboard."""
     counts = {"mastered": 0, "learning": 0, "new": 0, "total": 0}
     modules_out: list[dict] = []
+    chapters = chapter_unlock_state(progress)
     for module in sorted(progress.modules, key=lambda m: m.order):
         kps_out: list[dict] = []
-        mastered = 0
+        unlock = kp_unlock_state(progress, module.id)
         for kp in module.knowledge_points:
             status = objective_status(progress, kp)
             counts[status] += 1
             counts["total"] += 1
-            if status == "mastered":
-                mastered += 1
             kps_out.append(
                 {
                     "id": kp.id,
@@ -445,6 +548,8 @@ def map_summary(progress: LearningProgress, *, now: float | None = None) -> dict
                     "status": status,
                     "mastery": round(display_mastery(progress, kp), 3),
                     "mastery_source": mastery_source(progress, kp),
+                    "rubric": evaluate_rubric(progress, kp).to_dict(),
+                    **unlock[kp.id],
                     "override_note": (
                         progress.learner_mastery_overrides[kp.id].note
                         if kp.id in progress.learner_mastery_overrides
@@ -461,8 +566,7 @@ def map_summary(progress: LearningProgress, *, now: float | None = None) -> dict
                 # field existed; every reader falls back to the name.
                 "objective": module.objective,
                 "order": module.order,
-                "mastered": mastered,
-                "total": len(module.knowledge_points),
+                **chapters[module.id],
                 "knowledge_points": kps_out,
             }
         )
@@ -565,6 +669,8 @@ def objective_report(
         "mastered": is_mastered(progress, kp),
         "assessed_mastered": is_assessed_mastered(progress, kp),
         "mastery_source": mastery_source(progress, kp),
+        "rubric": evaluate_rubric(progress, kp).to_dict(),
+        **kp_unlock_state(progress, module_id)[kp.id],
         "override_note": (
             progress.learner_mastery_overrides[kp_id].note
             if kp_id in progress.learner_mastery_overrides

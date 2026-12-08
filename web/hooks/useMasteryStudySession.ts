@@ -45,6 +45,7 @@ export function useMasteryStudySession(
    * let a link hand a session tools its kind withholds.
    */
   requestedMode: MasteryMode = "study",
+  scope?: { chapterId?: string; reviewTargetId?: string },
 ) {
   const router = useRouter();
   const { t } = useTranslation();
@@ -62,6 +63,8 @@ export function useMasteryStudySession(
   const [sessionResolution, setSessionResolution] = useState<{
     routeKey: string;
     error: string | null;
+    archived?: boolean;
+    scoped?: boolean;
   } | null>(null);
   const [draftBinding, setDraftBinding] = useState<{
     routeKey: string;
@@ -202,20 +205,17 @@ export function useMasteryStudySession(
     const controller = new AbortController();
     sessionLoadRef.current = controller;
 
-    void fetchMasteryTopicSessions(pathId, { cache: "no-store" })
+    let archived = false;
+    let scoped = false;
+    void fetchMasteryTopicSessions(pathId, { cache: "no-store", signal: controller.signal })
       .then((topicSessions) => {
         if (controller.signal.aborted) return;
-        if (
-          !topicSessions.some(
-            (candidate) => candidate.session_id === routeSessionId,
-          )
-        ) {
-          throw new Error(
-            t(
-              "This session belongs to a different topic. Open a session from this topic instead.",
-            ),
-          );
+        const entry = topicSessions.find((candidate) => candidate.session_id === routeSessionId);
+        if (!entry) {
+          throw new Error(t("This session belongs to a different topic. Open a session from this topic instead."));
         }
+        archived = entry.archived_at != null;
+        scoped = Boolean(entry.session_role && entry.session_role !== "legacy");
         const cached = showCachedSession(routeSessionId);
         if (cached) {
           configureSession(
@@ -234,7 +234,7 @@ export function useMasteryStudySession(
           sessionConfiguration,
           routeSessionId,
         );
-        setSessionResolution({ routeKey, error: null });
+        setSessionResolution({ routeKey, error: null, archived, scoped });
       })
       .catch((reason: unknown) => {
         if (controller.signal.aborted) return;
@@ -321,6 +321,16 @@ export function useMasteryStudySession(
         })
       );
 
+  const chapterId = scope?.chapterId;
+  const reviewTargetId = scope?.reviewTargetId;
+  useEffect(() => {
+    if (!routeSessionId || sessionLoading || sessionError || (!chapterId && !reviewTargetId)) return;
+    configureSession({
+      ...(chapterId ? { masteryModuleId: chapterId } : {}),
+      ...(reviewTargetId ? { masteryReviewTargetId: reviewTargetId } : {}),
+    }, routeSessionId);
+  }, [chapterId, configureSession, reviewTargetId, routeSessionId, sessionError, sessionLoading]);
+
   // The kind actually in force: what the server remembers for an existing
   // conversation, and what this route asked for while a new one is still
   // being created.
@@ -334,5 +344,7 @@ export function useMasteryStudySession(
     sessionError,
     sessionLoading,
     sessionMode,
+    sessionArchived: sessionResolution?.routeKey === currentRouteKey && sessionResolution.archived,
+    sessionScoped: sessionResolution?.routeKey === currentRouteKey && sessionResolution.scoped,
   };
 }

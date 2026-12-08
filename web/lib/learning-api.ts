@@ -67,6 +67,33 @@ export async function initModules(bookId: string, modules: ModuleInit[]) {
 
 export type ObjectiveStatus = "new" | "learning" | "mastered";
 
+export type MasteryUnlockStatus = "mastered" | "unlocked" | "locked";
+
+export interface MasteryRubricItem {
+  id: string;
+  kind: "consecutive_correct" | "feynman_explanation" | "visual_task";
+  label_key: string;
+  current: number;
+  target: number;
+  satisfied: boolean;
+  detail: { task?: string };
+}
+
+export interface MasteryRubric {
+  knowledge_point_id: string;
+  kind: "quantitative" | "qualitative";
+  status: "not_started" | "in_progress" | "mastered";
+  mastered: boolean;
+  assessed_mastered: boolean;
+  mastery_source: "system" | "learner" | "";
+  sticky_cleared: boolean;
+  items: MasteryRubricItem[];
+  current_streak: number;
+  target_streak: number;
+  independent_attempts: number;
+  practice_attempts: number;
+}
+
 export interface MapKnowledgePoint {
   id: string;
   name: string;
@@ -78,6 +105,9 @@ export interface MapKnowledgePoint {
   mastery_source: "system" | "learner" | "";
   override_note: string;
   deferred?: boolean;
+  rubric?: MasteryRubric;
+  unlock_status?: MasteryUnlockStatus;
+  blocking_kp_name?: string;
 }
 
 export interface MapModule {
@@ -93,6 +123,10 @@ export interface MapModule {
   mastered: number;
   total: number;
   knowledge_points: MapKnowledgePoint[];
+  unlock_status?: MasteryUnlockStatus;
+  blocking_chapter_name?: string;
+  active_session_id?: string | null;
+  archived_session_count?: number;
 }
 
 export interface MasteryMap {
@@ -106,6 +140,7 @@ export interface MasteryMap {
 
 export interface NextStep {
   action: string;
+  module_id?: string;
   knowledge_point_id: string;
   knowledge_point_name: string;
   knowledge_point_type: string;
@@ -139,6 +174,8 @@ export interface BoardCard {
   module_name: string;
   status: ObjectiveStatus;
   mastery_level: number;
+  rubric?: MasteryRubric;
+  unlock_status?: MasteryUnlockStatus;
   next_review_at: number | null;
   position: { column: number; row: number };
 }
@@ -290,6 +327,7 @@ export interface ObjectiveReport {
   module_name: string;
   status: ObjectiveStatus;
   gate: "quantitative" | "qualitative";
+  rubric?: MasteryRubric;
   mastered: boolean;
   assessed_mastered: boolean;
   explained?: { summary: string; timestamp: number };
@@ -518,6 +556,7 @@ export interface MasteryTopic extends LearningOrigin {
   map: MasteryMap;
   reviews: TopicReview[];
   review_settings?: MasteryReviewSettings;
+  rubric_settings?: { quantitative_pass_streak: number };
   /** Null until the tutor has asked the learner about themselves. */
   learner_profile: LearnerProfile | null;
   session_count: number;
@@ -587,6 +626,9 @@ export interface LearnerProfile {
 }
 
 export interface TopicSession {
+  session_role?: "study" | "review" | "outline" | "legacy";
+  module_id?: string;
+  archived_at?: number | null;
   session_id: string;
   title: string;
   created_at: number;
@@ -600,7 +642,7 @@ export interface TopicSession {
   has_pending_question: boolean;
 }
 
-async function masteryJson<T>(
+export async function masteryJson<T>(
   path: string,
   init?: RequestInit,
   action = "load mastery data",
@@ -609,8 +651,9 @@ async function masteryJson<T>(
   if (!res.ok) {
     let detail = "";
     try {
-      const payload = (await res.json()) as { detail?: string };
-      detail = payload.detail ? `: ${payload.detail}` : "";
+      const payload = (await res.json()) as { detail?: string | { message?: string } };
+      const message = typeof payload.detail === "string" ? payload.detail : payload.detail?.message;
+      detail = message ? `: ${message}` : "";
     } catch {
       // The status remains actionable when an upstream proxy returns HTML.
     }
@@ -865,13 +908,14 @@ export function setMasteryObjectiveOverride(
   objectiveId: string,
   mastered: boolean,
   note = "",
+  chapterId?: string,
 ): Promise<{ status: string; path_revision: number; map: MasteryMap }> {
   return masteryJson(
     `/api/mastery-paths/topics/${encodeURIComponent(pathId)}/objectives/${encodeURIComponent(objectiveId)}/override`,
     {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ mastered, note }),
+      body: JSON.stringify({ mastered, note, chapter_id: chapterId }),
     },
     mastered ? "mark objective mastered" : "restore objective assessment",
   );

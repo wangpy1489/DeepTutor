@@ -45,20 +45,29 @@ def _kp(kp_id: str, kp_type: KnowledgeType, name: str = "") -> KnowledgePoint:
 # ── per-type gate ──────────────────────────────────────────────────────────
 
 
-def test_memory_gate_requires_high_quantitative_mastery():
+def test_memory_rubric_uses_independent_answers():
     kp = _kp("kp1", KnowledgeType.MEMORY)
     progress = _progress(kp)
-    progress.mastery_levels["kp1"] = 0.8
+    progress.mastery_levels[kp.id] = 0.95
     assert policy.is_mastered(progress, kp) is False
-    progress.mastery_levels["kp1"] = 0.9
+    progress.quiz_attempts.append(
+        QuizAttempt(question_id="first", knowledge_point_id=kp.id, is_correct=True)
+    )
+    assert policy.is_mastered(progress, kp) is False
+    progress.quiz_attempts.append(
+        QuizAttempt(question_id="second", knowledge_point_id=kp.id, is_correct=True)
+    )
     assert policy.is_mastered(progress, kp) is True
 
 
-def test_procedure_gate_uses_same_quantitative_bar():
+def test_procedure_rubric_respects_the_configured_streak():
     kp = _kp("kp1", KnowledgeType.PROCEDURE)
     progress = _progress(kp)
-    progress.mastery_levels["kp1"] = 0.89
-    assert policy.is_mastered(progress, kp) is False
+    progress.quantitative_pass_streak = 1
+    progress.quiz_attempts.append(
+        QuizAttempt(question_id="first", knowledge_point_id=kp.id, is_correct=True)
+    )
+    assert policy.is_mastered(progress, kp) is True
 
 
 def test_concept_gate_is_qualitative_not_quantitative():
@@ -82,7 +91,7 @@ def test_objective_status_new_learning_mastered():
         QuizAttempt(question_id="q", knowledge_point_id="kp1", is_correct=False)
     )
     assert policy.objective_status(progress, kp) == "learning"
-    progress.mastery_levels["kp1"] = 0.95
+    progress.legacy_cleared_objectives["kp1"] = True
     assert policy.objective_status(progress, kp) == "mastered"
 
 
@@ -114,7 +123,7 @@ def test_learner_override_advances_without_faking_assessed_mastery():
 def test_next_objective_skips_mastered_and_returns_first_open():
     kp1, kp2 = _kp("kp1", KnowledgeType.MEMORY), _kp("kp2", KnowledgeType.MEMORY)
     progress = _progress(kp1, kp2)
-    progress.mastery_levels["kp1"] = 0.95  # already proven -> compression
+    progress.legacy_cleared_objectives["kp1"] = True  # already proven -> compression
     step = policy.next_objective(progress)
     assert step.knowledge_point_id == "kp2"
     assert step.action == "probe"
@@ -213,7 +222,7 @@ def test_pending_non_choice_context_keeps_type_without_options_or_answer():
 def test_next_objective_due_review_beats_new_ground():
     kp1, kp2 = _kp("kp1", KnowledgeType.MEMORY), _kp("kp2", KnowledgeType.MEMORY)
     progress = _progress(kp1, kp2)
-    progress.mastery_levels["kp1"] = 0.95  # mastered, but due for review
+    progress.legacy_cleared_objectives["kp1"] = True  # mastered, but due for review
     progress.review_queue = [
         ReviewTask(
             id="r1",
@@ -233,7 +242,7 @@ def test_next_objective_due_review_beats_new_ground():
 def test_due_reviews_order_by_forgetting_risk_before_priority():
     kp1, kp2 = _kp("kp_high", KnowledgeType.MEMORY), _kp("kp_low", KnowledgeType.MEMORY)
     progress = _progress(kp1, kp2)
-    progress.mastery_levels.update(kp_high=0.95, kp_low=0.95)
+    progress.legacy_cleared_objectives.update(kp_high=True, kp_low=True)
     now = time.time()
     progress.review_queue = [
         ReviewTask(
@@ -292,7 +301,7 @@ def test_unmastered_due_tasks_do_not_become_review_work():
 def test_next_objective_complete_when_all_mastered():
     kp = _kp("kp1", KnowledgeType.MEMORY)
     progress = _progress(kp)
-    progress.mastery_levels["kp1"] = 0.95
+    progress.legacy_cleared_objectives["kp1"] = True
     assert policy.next_objective(progress).action == "complete"
 
 
@@ -326,7 +335,7 @@ def test_next_objective_returns_deferred_when_nothing_else_is_open():
 def test_map_summary_counts_and_completion():
     kp1, kp2 = _kp("kp1", KnowledgeType.MEMORY), _kp("kp2", KnowledgeType.CONCEPT)
     progress = _progress(kp1, kp2)
-    progress.mastery_levels["kp1"] = 0.95
+    progress.legacy_cleared_objectives["kp1"] = True
     summary = policy.map_summary(progress)
     assert summary["counts"] == {"mastered": 1, "learning": 0, "new": 1, "total": 2}
     assert summary["complete"] is False

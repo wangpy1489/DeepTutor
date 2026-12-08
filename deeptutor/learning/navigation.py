@@ -282,11 +282,17 @@ async def topic_sessions(
     session_ids = await asyncio.to_thread(learning_store.list_session_ids, path_id)
     if not session_ids:
         return []
-    active_interaction = await asyncio.to_thread(
-        learning_store.get_active_interaction,
-        path_id,
+    bindings = await asyncio.gather(
+        *(asyncio.to_thread(learning_store.get_session_binding, sid) for sid in session_ids)
     )
-    pending_session_id = active_interaction.session_id if active_interaction else ""
+    by_session = dict(zip(session_ids, bindings, strict=True))
+    interactions = await asyncio.gather(
+        *(
+            asyncio.to_thread(learning_store.get_active_interaction, path_id, session_id=sid)
+            for sid in session_ids
+        )
+    )
+    pending_sessions = {entry.session_id for entry in interactions if entry}
 
     from deeptutor.services.session import get_session_store
 
@@ -296,6 +302,8 @@ async def topic_sessions(
         session_id = str(session.get("session_id") or session.get("id") or "")
         preferences = session.get("preferences") or {}
         last_message = str(session.get("last_message") or "").strip()
+        binding = by_session.get(session_id) or {}
+        archived_at = binding.get("archived_at")
         rows.append(
             {
                 "session_id": session_id,
@@ -307,10 +315,11 @@ async def topic_sessions(
                 "message_count": int(session.get("message_count") or 0),
                 "last_message": last_message[:240],
                 "pinned": bool(preferences.get("pinned")),
-                "archived": bool(preferences.get("archived")),
-                "has_pending_question": bool(
-                    pending_session_id and pending_session_id == session_id
-                ),
+                "archived": bool(archived_at is not None or preferences.get("archived")),
+                "archived_at": archived_at,
+                "session_role": binding.get("session_role", "legacy"),
+                "module_id": binding.get("module_id", ""),
+                "has_pending_question": session_id in pending_sessions,
             }
         )
     rows.sort(key=lambda row: row["updated_at"], reverse=True)

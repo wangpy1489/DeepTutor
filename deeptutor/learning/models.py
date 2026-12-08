@@ -147,6 +147,7 @@ class QuizAttempt(BaseModel):
     # Actual assistance, distinct from the result-dependent completion mark,
     # so correcting a grade can restore independence without erasing help.
     assistance_used: bool = False
+    review_only: bool = False
 
     @model_validator(mode="after")
     def _legacy_result(self):
@@ -187,6 +188,8 @@ class LearningEvidence(BaseModel):
     """
 
     model_config = ConfigDict(extra="ignore")
+
+    review_only: bool = False
 
     evidence_id: str = ""
     question_id: str = ""
@@ -499,6 +502,9 @@ class InteractionStatus(str, Enum):
     ABANDONED = "abandoned"
 
 
+SessionRole = Literal["study", "review", "outline", "legacy"]
+
+
 class MasteryInteraction(BaseModel):
     """A persisted question/answer transaction for a mastery path."""
 
@@ -751,6 +757,17 @@ class ReadingLearningRecords(BaseModel):
     activities: list[ReadingActivityRecord] = Field(default_factory=list)
 
 
+class StudyBrief(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    knowledge_point_id: str
+    effective_analogies: list[str] = Field(default_factory=list)
+    known_misconceptions: list[str] = Field(default_factory=list)
+    learner_notes: str = ""
+    distilled_at: float | None = None
+    distilled_from_turn_id: str = ""
+
+
 class LearningProgress(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
@@ -770,6 +787,10 @@ class LearningProgress(BaseModel):
     current_stage: LearningStage = LearningStage.DIAGNOSTIC
     current_kp_index: int = 0
     mastery_levels: dict[str, float] = Field(default_factory=dict)
+    quantitative_pass_streak: int = Field(default=2, ge=1, le=3)
+    legacy_cleared_objectives: dict[str, bool] = Field(default_factory=dict)
+    cleared_streak_targets: dict[str, int] = Field(default_factory=dict)
+    study_briefs: dict[str, StudyBrief] = Field(default_factory=dict)
     # Qualitative gate for CONCEPT / DESIGN knowledge points: True once the
     # tutor judges the learner's explanation sufficient (``mastery_assess``).
     # The quantitative ``mastery_levels`` gate covers MEMORY / PROCEDURE.

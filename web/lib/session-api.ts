@@ -105,6 +105,8 @@ export interface SessionPreferences {
   mastery_path_id?: string;
   /** "outline" | "study" | "review" — what this mastery conversation is for. */
   mastery_session_mode?: string;
+  mastery_module_id?: string | null;
+  mastery_review_target_id?: string | null;
   /** Note page a notebook companion conversation is held beside. */
   note_document_id?: string;
   /** Create mode: the artifact kind ("skill" | "persona") every turn of this

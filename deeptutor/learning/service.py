@@ -461,6 +461,14 @@ class LearningService:
         """Replace all modules and clean stale KP state."""
         new_kp_ids = {kp.id for m in modules for kp in m.knowledge_points}
 
+        for field in (
+            progress.legacy_cleared_objectives,
+            progress.cleared_streak_targets,
+            progress.study_briefs,
+        ):
+            for kp_id in field.keys() - new_kp_ids:
+                del field[kp_id]
+
         # Clean stale KP state
         for key in list(progress.mastery_levels.keys()):
             if key not in new_kp_ids:
@@ -653,6 +661,7 @@ class LearningService:
         assistance_used: bool = False,
         verdict: dict[str, Any] | None = None,
         completes_question_id: str = "",
+        is_review: bool = False,
     ) -> bool:
         """Mutate one aggregate with a grade without performing I/O."""
         is_correct = (
@@ -689,6 +698,7 @@ class LearningService:
                 visual_context=visual_context or {},
                 completes_question_id=completes_question_id,
                 assistance_used=actual_assistance,
+                review_only=is_review,
             ),
         )
         evidence = None
@@ -702,9 +712,10 @@ class LearningService:
                 retrying=retrying,
                 session_id=session_id,
                 turn_id=turn_id,
-                assessment_type="review" if already_scheduled else "quiz",
+                assessment_type="review" if is_review or already_scheduled else "quiz",
             )
             evidence.visual_context = visual_context or {}
+            evidence.review_only = is_review
             evidence.hints_used = max(
                 int((visual_context or {}).get("hints_used") or 0), int(assistance_used)
             )
@@ -886,6 +897,31 @@ class LearningService:
             turn_id=turn_id,
         )
 
+    @staticmethod
+    def _scoped_session(tx, session_id: str) -> dict | None:
+        binding = tx.session_binding(session_id) if session_id else None
+        if binding is None or binding["session_role"] == "legacy":
+            return None
+        if binding["path_id"] != tx.progress.book_id or binding["archived_at"] is not None:
+            raise MasteryInteractionError(
+                "This session is archived or belongs to another Learning Path"
+            )
+        return binding
+
+    @staticmethod
+    def _check_scoped_target(progress: LearningProgress, binding: dict, kp_id: str) -> None:
+        from deeptutor.learning.policy import find_knowledge_point, is_mastered, kp_unlock_state
+
+        kp, module_id, _ = find_knowledge_point(progress, kp_id)
+        role = binding["session_role"]
+        if role == "study" and kp and module_id == binding["module_id"]:
+            state = kp_unlock_state(progress, module_id)[kp_id]
+            if state["unlock_status"] != "locked":
+                return
+        if role == "review" and kp and is_mastered(progress, kp):
+            return
+        raise MasteryInteractionError("This KnowledgePoint is unavailable in the current session")
+
     def register_question(
         self,
         book_id: str,
@@ -917,8 +953,9 @@ class LearningService:
             )
 
         def register(tx):
-            active = tx.active_interaction()
-            if active is None:
+            binding = self._scoped_session(tx, session_id)
+            active = tx.active_interaction(session_id=session_id if binding else None)
+            if active is None and not binding:
                 active = self._interaction_from_legacy_pending(
                     tx.progress, session_id=session_id, turn_id=turn_id
                 )
@@ -1041,7 +1078,14 @@ class LearningService:
                         "completes_question_id must name the objective's latest partial attempt"
                     )
             known_ids = {kp.id for module in tx.progress.modules for kp in module.knowledge_points}
+            if binding and any(
+                tx.get_interaction(question.question_id)
+                for question in [pending, *pending.questions]
+            ):
+                raise MasteryInteractionError("This question ID has already been used")
             for question in leaves:
+                if binding:
+                    self._check_scoped_target(tx.progress, binding, question.knowledge_point_id)
                 if question.knowledge_point_id not in known_ids:
                     raise MasteryInteractionError(
                         f"Unknown objective {question.knowledge_point_id!r}; refresh mastery_status"
@@ -1085,7 +1129,8 @@ class LearningService:
                 session_id=session_id,
                 turn_id=turn_id,
             )
-            tx.progress.pending_question = pending
+            if not binding:
+                tx.progress.pending_question = pending
             for question in leaves:
                 tx.progress.deferred_objectives.pop(question.knowledge_point_id, None)
             tx.put_interaction(interaction)
@@ -1118,13 +1163,19 @@ class LearningService:
         """Persist that an interaction card has been presented to the learner."""
 
         def mark(tx):
+            binding = self._scoped_session(tx, session_id)
+            scope = session_id if binding else None
             interaction = (
-                tx.get_interaction(interaction_id) if interaction_id else tx.active_interaction()
+                tx.get_interaction(interaction_id)
+                if interaction_id
+                else tx.active_interaction(session_id=scope)
             )
             if interaction is None:
-                active = tx.active_interaction()
+                active = tx.active_interaction(session_id=scope)
                 if active is not None and interaction_id:
                     raise StaleInteractionError(interaction_id, active.interaction_id)
+                if binding:
+                    return None
                 interaction = self._interaction_from_legacy_pending(
                     tx.progress, session_id=session_id, turn_id=turn_id
                 )
@@ -1132,6 +1183,8 @@ class LearningService:
                     return None
                 if interaction_id and interaction.interaction_id != interaction_id:
                     raise StaleInteractionError(interaction_id, interaction.interaction_id)
+            if binding and interaction.session_id != session_id:
+                raise NoPendingInteractionError("This question belongs to a different session")
             if interaction.status == InteractionStatus.REGISTERED:
                 interaction.status = InteractionStatus.AWAITING_INPUT
                 interaction.session_id = session_id or interaction.session_id
@@ -1166,13 +1219,19 @@ class LearningService:
         """
 
         def record(tx):
+            binding = self._scoped_session(tx, session_id)
+            scope = session_id if binding else None
             interaction = (
-                tx.get_interaction(interaction_id) if interaction_id else tx.active_interaction()
+                tx.get_interaction(interaction_id)
+                if interaction_id
+                else tx.active_interaction(session_id=scope)
             )
             if interaction is None:
-                active = tx.active_interaction()
+                active = tx.active_interaction(session_id=scope)
                 if active is not None and interaction_id:
                     raise StaleInteractionError(interaction_id, active.interaction_id)
+                if binding:
+                    return None
                 interaction = self._interaction_from_legacy_pending(
                     tx.progress, session_id=session_id, turn_id=turn_id
                 )
@@ -1180,6 +1239,8 @@ class LearningService:
                 return None
             if interaction_id and interaction.interaction_id != interaction_id:
                 raise StaleInteractionError(interaction_id, interaction.interaction_id)
+            if binding and interaction.session_id != session_id:
+                raise NoPendingInteractionError("This question belongs to a different session")
             if interaction.question.questions:
                 if interaction.status == InteractionStatus.ABANDONED:
                     raise NoPendingInteractionError("The question was abandoned")
@@ -1307,10 +1368,12 @@ class LearningService:
         """
 
         def grade(tx):
+            binding = self._scoped_session(tx, session_id)
+            scope = session_id if binding else None
             interaction = tx.get_interaction(question_id) if question_id else None
             if interaction is None and not question_id:
-                interaction = tx.active_interaction()
-            if interaction is None:
+                interaction = tx.active_interaction(session_id=scope)
+            if interaction is None and not binding:
                 legacy = self._interaction_from_legacy_pending(
                     tx.progress, session_id=session_id, turn_id=turn_id
                 )
@@ -1318,12 +1381,14 @@ class LearningService:
                     interaction = legacy
                     tx.put_interaction(interaction)
             if interaction is None:
-                active = tx.active_interaction()
+                active = tx.active_interaction(session_id=scope)
                 if active is not None and question_id:
                     raise StaleInteractionError(question_id, active.interaction_id)
                 raise NoPendingInteractionError("No question is awaiting an answer")
             if question_id and interaction.interaction_id != question_id:
                 raise StaleInteractionError(question_id, interaction.interaction_id)
+            if binding and interaction.session_id != session_id:
+                raise NoPendingInteractionError("This question belongs to a different session")
             if interaction.status == InteractionStatus.GRADED:
                 if interaction.question.questions and answers is not None:
                     self._merge_group_answers(interaction, answers)
@@ -1693,7 +1758,11 @@ class LearningService:
         interaction.answers = submitted
         interaction.session_id = session_id or interaction.session_id
         interaction.turn_id = turn_id or interaction.turn_id
-        if complete:
+        if (
+            complete
+            and tx.progress.pending_question is not None
+            and tx.progress.pending_question.question_id == pending.question_id
+        ):
             tx.progress.pending_question = None
         tx.put_interaction(interaction)
         tx.emit(
@@ -1796,6 +1865,23 @@ class LearningService:
                 except ValueError as exc:
                     raise MasteryInteractionError(str(exc)) from exc
                 visual_result = verdict["result"]
+        from deeptutor.learning.policy import find_knowledge_point, is_assessed_mastered
+
+        binding = self._scoped_session(tx, session_id or interaction.session_id)
+        role = binding["session_role"] if binding else "legacy"
+        if binding:
+            self._check_scoped_target(tx.progress, binding, pending.knowledge_point_id)
+        kp, _, _ = find_knowledge_point(tx.progress, pending.knowledge_point_id)
+        was_mastered = bool(kp and is_assessed_mastered(tx.progress, kp))
+        had_error = (
+            any(
+                rec.knowledge_point_id == pending.knowledge_point_id
+                and rec.status in {"active", "retrying"}
+                for rec in tx.progress.error_records
+            )
+            if role == "study"
+            else False
+        )
         is_correct = (
             None
             if visual_result == "ungraded" or verdict and not verdict["final"]
@@ -1814,12 +1900,27 @@ class LearningService:
                 assistance_used=pending.assistance_used,
                 verdict=verdict,
                 completes_question_id=pending.completes_question_id,
+                is_review=role == "review",
             )
         )
         if verdict:
             is_correct = verdict["is_correct"]
             visual_result = verdict["result"]
             visual_diagnosis = verdict["feedback"]
+        if (
+            role == "study"
+            and kp
+            and (
+                (not was_mastered and is_assessed_mastered(tx.progress, kp))
+                or (is_correct and had_error and not pending.assistance_used)
+            )
+        ):
+            tx.emit(
+                "study_brief.requested",
+                {"knowledge_point_id": kp.id},
+                session_id=session_id,
+                turn_id=turn_id,
+            )
         return raw_answer, is_correct, visual_result, visual_diagnosis
 
     def replace_modules_for_path(
@@ -1950,12 +2051,7 @@ class LearningService:
                 if tx.progress.pending_question is not None
                 else ""
             )
-            active_interaction = tx.active_interaction()
-            active_kp_id = (
-                active_interaction.question.knowledge_point_id
-                if active_interaction is not None
-                else ""
-            )
+            active_interactions = tx.active_interactions()
 
             if fresh_identity:
                 reserved = _reserved_objective_ids(tx.progress)
@@ -2016,31 +2112,37 @@ class LearningService:
                     for question in pending_leaves:
                         question.module_id = objective_locations[question.knowledge_point_id][0]
 
-            if active_interaction is not None:
-                active_leaves = active_interaction.question.questions or [
-                    active_interaction.question
-                ]
-                active_interaction_removed = active_kp_id not in objective_locations or any(
-                    q.knowledge_point_id not in objective_locations for q in active_leaves
+            for active_interaction in active_interactions:
+                question = active_interaction.question
+                leaves = question.questions or [question]
+                binding = tx.session_binding(active_interaction.session_id)
+                original_chapter = (
+                    binding["module_id"] if binding and binding["session_role"] == "study" else ""
                 )
-                if active_interaction_removed:
-                    if not dry_run:
-                        tx.abandon_active_interactions()
-                else:
-                    active_module_id = objective_locations[active_kp_id][0]
-                    active_changed = (
-                        active_interaction.question.module_id != active_module_id
-                        or any(
-                            question.module_id
-                            != objective_locations[question.knowledge_point_id][0]
-                            for question in active_leaves
-                        )
+                removed = any(
+                    leaf.knowledge_point_id not in objective_locations
+                    or (
+                        original_chapter
+                        and objective_locations[leaf.knowledge_point_id][0] != original_chapter
                     )
-                    active_interaction.question.module_id = active_module_id
-                    for question in active_leaves:
-                        question.module_id = objective_locations[question.knowledge_point_id][0]
-                    if active_changed and not dry_run:
+                    for leaf in [question, *question.questions]
+                )
+                if removed:
+                    active_interaction_removed = True
+                    if not dry_run:
+                        active_interaction.status = InteractionStatus.ABANDONED
                         tx.put_interaction(active_interaction)
+                    continue
+                new_module_id = objective_locations[question.knowledge_point_id][0]
+                active_changed = question.module_id != new_module_id or any(
+                    leaf.module_id != objective_locations[leaf.knowledge_point_id][0]
+                    for leaf in leaves
+                )
+                question.module_id = new_module_id
+                for leaf in leaves:
+                    leaf.module_id = objective_locations[leaf.knowledge_point_id][0]
+                if active_changed and not dry_run:
+                    tx.put_interaction(active_interaction)
         if not dry_run:
             tx.touch()
             tx.emit(
@@ -2345,7 +2447,9 @@ class LearningService:
 
         return self._store.mutate(book_id, record, create=not bool(updates or clear_fields))
 
-    def abandon_active_question(self, book_id: str) -> tuple[LearningProgress, bool]:
+    def abandon_active_question(
+        self, book_id: str, *, session_id: str = "", question_id: str = ""
+    ) -> tuple[LearningProgress, bool]:
         """Drop the outstanding question so the path can move on.
 
         A posed question outranks everything in ``policy.next_objective`` and
@@ -2361,9 +2465,15 @@ class LearningService:
         """
 
         def abandon(tx):
-            interaction = tx.active_interaction()
-            abandoned = tx.abandon_active_interactions() > 0
-            if tx.progress.pending_question is not None:
+            binding = self._scoped_session(tx, session_id)
+            interaction = tx.active_interaction(session_id=session_id if binding else None)
+            if question_id and (not interaction or interaction.interaction_id != question_id):
+                return False
+            abandoned = interaction is not None
+            if interaction:
+                interaction.status = InteractionStatus.ABANDONED
+                tx.put_interaction(interaction)
+            if not binding and tx.progress.pending_question is not None:
                 tx.progress.pending_question = None
                 abandoned = True
             if not abandoned:
@@ -2377,11 +2487,59 @@ class LearningService:
 
         return self._store.mutate(book_id, abandon)
 
+    def update_quantitative_pass_streak(self, path_id: str, streak: int) -> LearningProgress:
+        if type(streak) is not int or streak not in (1, 2, 3):
+            raise ValueError("Pass streak must be 1, 2, or 3")
+
+        def update(tx):
+            from deeptutor.learning.rubric import evaluate_rubric
+
+            progress = tx.progress
+            previous = progress.quantitative_pass_streak
+            if previous == streak:
+                return
+            if streak > previous:
+                for chapter in progress.modules:
+                    for kp in chapter.knowledge_points:
+                        rubric = evaluate_rubric(progress, kp)
+                        if rubric.kind == "quantitative" and rubric.assessed_mastered:
+                            earned = progress.cleared_streak_targets.get(kp.id, previous)
+                            progress.cleared_streak_targets[kp.id] = min(earned, previous)
+            progress.quantitative_pass_streak = streak
+            tx.touch()
+            tx.emit("rubric.settings_changed", {"quantitative_pass_streak": streak})
+
+        progress, _ = self.store.mutate(path_id, update)
+        return progress
+
+    def update_study_brief_notes(self, path_id: str, kp_id: str, notes: str) -> LearningProgress:
+        if len(notes) > 1000:
+            raise ValueError("Study Brief notes must be 1000 characters or fewer")
+
+        def update(tx):
+            from deeptutor.learning.models import StudyBrief
+            from deeptutor.learning.policy import find_knowledge_point
+
+            kp, _, _ = find_knowledge_point(tx.progress, kp_id)
+            if kp is None:
+                raise KeyError(kp_id)
+            brief = tx.progress.study_briefs.get(kp_id) or StudyBrief(knowledge_point_id=kp_id)
+            brief.learner_notes = notes.strip()
+            tx.progress.study_briefs[kp_id] = brief
+            tx.touch()
+            tx.emit("study_brief.notes_updated", {"knowledge_point_id": kp_id})
+
+        progress, _ = self.store.mutate(path_id, update)
+        return progress
+
     def reset_path(self, book_id: str) -> LearningProgress:
         def reset(tx):
             progress = tx.progress
             progress.current_stage = LearningStage.DIAGNOSTIC
             progress.mastery_levels = {}
+            progress.legacy_cleared_objectives = {}
+            progress.cleared_streak_targets = {}
+            progress.study_briefs = {}
             progress.qualitative_mastery = {}
             progress.quiz_attempts = []
             progress.error_records = []
@@ -2413,21 +2571,45 @@ class LearningService:
         *,
         mastered: bool,
         note: str = "",
+        chapter_id: str | None = None,
     ) -> LearningProgress:
         """Set or clear an explicit learner claim without changing evidence."""
 
         def update(tx):
-            from deeptutor.learning.policy import find_knowledge_point
+            from deeptutor.learning.policy import find_knowledge_point, kp_unlock_state
 
-            kp, _, _ = find_knowledge_point(tx.progress, kp_id)
+            kp, module_id, _ = find_knowledge_point(tx.progress, kp_id)
             if kp is None:
                 raise MasteryInteractionError(f"Unknown objective {kp_id!r}")
+            if chapter_id is not None and (
+                chapter_id != module_id
+                or kp_unlock_state(tx.progress, module_id)[kp_id]["unlock_status"] == "locked"
+            ):
+                raise MasteryInteractionError(
+                    "Complete the preceding KnowledgePoint before marking this one mastered"
+                )
             if mastered:
                 tx.progress.learner_mastery_overrides[kp_id] = LearnerMasteryOverride(
                     knowledge_point_id=kp_id,
                     note=str(note or "").strip()[:500],
                 )
                 tx.progress.deferred_objectives.pop(kp_id, None)
+                if chapter_id and (session_id := tx.active_chapter_session(chapter_id)):
+                    interaction = tx.active_interaction(session_id=session_id)
+                    if interaction and any(
+                        question.knowledge_point_id == kp_id
+                        for question in interaction.question.questions or [interaction.question]
+                    ):
+                        interaction.status = InteractionStatus.ABANDONED
+                        tx.put_interaction(interaction)
+                        tx.emit(
+                            "interaction.abandoned",
+                            {
+                                "interaction_id": interaction.interaction_id,
+                                "reason": "learner_mastery",
+                            },
+                            session_id=session_id,
+                        )
                 event_type = "mastery.overridden"
             else:
                 if kp_id not in tx.progress.learner_mastery_overrides:
@@ -2520,11 +2702,13 @@ class LearningService:
             raise MasteryInteractionError("correcting a question requires the new expected_answer")
 
         def repair(tx):
+            binding = self._scoped_session(tx, session_id)
+            scope = session_id if binding else None
             requested_id = str(question_id or "").strip()
             interaction = tx.get_interaction(requested_id) if requested_id else None
             if interaction is None and not requested_id:
-                interaction = tx.active_interaction()
-            pending = tx.progress.pending_question
+                interaction = tx.active_interaction(session_id=scope)
+            pending = tx.progress.pending_question if not binding else None
             if interaction is not None:
                 resolved_id = interaction.interaction_id
             elif requested_id:
@@ -2552,7 +2736,7 @@ class LearningService:
                 and tx.progress.pending_question is not None
                 and tx.progress.pending_question.question_id == resolved_id
             ):
-                pending = tx.progress.pending_question
+                pending = tx.progress.pending_question if not binding else None
 
             attempts = [
                 attempt
@@ -2602,6 +2786,10 @@ class LearningService:
             module_id = (question.module_id if question is not None else "") or (
                 attempts[0].module_id if attempts else ""
             )
+            if binding:
+                if interaction is None or interaction.session_id != session_id:
+                    raise MasteryInteractionError("The question belongs to a different session")
+                self._check_scoped_target(tx.progress, binding, kp_id)
             question_type = question.question_type if question is not None else "short"
             previous_expected = original_expected
             previous_is_correct = attempts[0].is_correct if attempts else None
@@ -2649,9 +2837,10 @@ class LearningService:
                 ]
                 if pending is not None:
                     tx.progress.pending_question = None
-                active = tx.active_interaction()
+                active = tx.active_interaction(session_id=scope)
                 if active is not None and active.interaction_id == resolved_id:
-                    tx.abandon_active_interactions()
+                    active.status = InteractionStatus.ABANDONED
+                    tx.put_interaction(active)
                 elif interaction is not None and interaction.status != InteractionStatus.ABANDONED:
                     interaction.result = {
                         **dict(interaction.result or {}),
@@ -2781,6 +2970,12 @@ class LearningService:
                     if event.hints_used and attempt.is_correct:
                         event.quality = min(event.quality, 0.6)
 
+            if attempts and kp_id in tx.progress.legacy_cleared_objectives:
+                from deeptutor.learning.policy import find_knowledge_point, gate_was_cleared
+
+                kp, _, _ = find_knowledge_point(tx.progress, kp_id)
+                if kp and not gate_was_cleared(tx.progress, kp):
+                    tx.progress.legacy_cleared_objectives.pop(kp_id)
             self._recompute_objective_state(tx.progress, kp_id, scheduler)
             if interaction is not None and interaction.result.get("group_question_id"):
                 self._refresh_group_result(tx, interaction)
@@ -2982,7 +3177,11 @@ class LearningService:
         _assessment: dict | None = None,
     ) -> LearningProgress:
         def record(tx):
-            from deeptutor.learning.policy import QUALITATIVE_TYPES, find_knowledge_point
+            from deeptutor.learning.policy import (
+                QUALITATIVE_TYPES,
+                find_knowledge_point,
+                is_assessed_mastered,
+            )
 
             kp, _, _ = find_knowledge_point(tx.progress, kp_id)
             if kp is None:
@@ -2993,6 +3192,11 @@ class LearningService:
                 raise MasteryInteractionError(
                     f"Objective {kp.name!r} must be graded with mastery_quiz + mastery_grade"
                 )
+            binding = self._scoped_session(tx, session_id)
+            if binding:
+                self._check_scoped_target(tx.progress, binding, kp_id)
+            role = binding["session_role"] if binding else "legacy"
+            was_mastered = is_assessed_mastered(tx.progress, kp)
             from deeptutor.learning.lesson_evidence import (
                 COVERED_SOURCES,
                 LessonUnavailable,
@@ -3036,10 +3240,18 @@ class LearningService:
                 session_id=session_id,
                 turn_id=turn_id,
                 verdict=_assessment["receipt"] if _assessment else None,
+                is_review=role == "review",
             )
             if not applied:
                 return
             tx.touch()
+            if role == "study" and not was_mastered and is_assessed_mastered(tx.progress, kp):
+                tx.emit(
+                    "study_brief.requested",
+                    {"knowledge_point_id": kp_id},
+                    session_id=session_id,
+                    turn_id=turn_id,
+                )
             tx.emit(
                 "mastery.assessed",
                 {
@@ -3078,6 +3290,7 @@ class LearningService:
         session_id: str = "",
         turn_id: str = "",
         verdict: dict | None = None,
+        is_review: bool = False,
     ) -> bool:
         evidence_id = ""
         if session_id or turn_id:
@@ -3088,25 +3301,26 @@ class LearningService:
             if any(item.evidence_id == evidence_id for item in progress.learning_evidence):
                 return False
         was_passed = bool(progress.qualitative_mastery.get(kp_id, False))
-        if passed or not was_passed:
+        if not is_review and (passed or not was_passed):
             # A failed re-assessment keeps a passed objective passed (the
             # spaced-repetition decay still moves the next review closer);
             # review repairs memory decay, it does not re-run the gate.
             progress.qualitative_mastery[kp_id] = bool(passed)
         progress.deferred_objectives.pop(kp_id, None)
         current = progress.mastery_levels.get(kp_id, 0.0)
-        if passed:
+        if passed and not is_review:
             progress.mastery_levels[kp_id] = max(current, 1.0)
-        elif not was_passed:
+        elif not was_passed and not is_review:
             progress.mastery_levels[kp_id] = min(current, 0.4)
-        if evidence:
+        if evidence and not is_review:
             progress.feynman_explanations[kp_id] = evidence
         moment = time.time()
         review_evidence = LearningEvidence(
             evidence_id=evidence_id,
             knowledge_point_id=kp_id,
             timestamp=moment,
-            assessment_type="qualitative",
+            assessment_type="review" if is_review else "qualitative",
+            review_only=is_review,
             result=verdict["result"] if verdict else ("correct" if passed else "partial"),
             quality={"correct": 1.0, "partial": 0.5, "incorrect": 0.0}[verdict["result"]]
             if verdict
@@ -3381,11 +3595,16 @@ class LearningService:
         from deeptutor.learning.lesson_evidence import LessonUnavailable, objective_fingerprint
 
         question_id = kwargs.get("question_id", "")
+        session_id = kwargs.get("session_id") or ""
+        binding = self.store.get_session_binding(session_id) if session_id else None
+        scope = session_id if binding and binding["session_role"] != "legacy" else None
         interaction = (
             self._store.get_interaction(book_id, question_id)
             if question_id
-            else self._store.get_active_interaction(book_id)
+            else self._store.get_active_interaction(book_id, session_id=scope)
         )
+        if scope and interaction and interaction.session_id != session_id:
+            raise NoPendingInteractionError("This question belongs to a different session")
         if interaction is None:
             legacy_progress = self._store.load(book_id)
             legacy = legacy_progress.pending_question if legacy_progress else None

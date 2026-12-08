@@ -1,7 +1,7 @@
 "use client";
 
 import { scopedUrl } from "@/lib/workspace-scope";
-import { MASTERY_HOME, masterySessionsRoute, masteryTopicRoute } from "@/lib/learning-routes";
+import { MASTERY_HOME, masteryChapterRoute, masterySessionsRoute, masteryTopicRoute } from "@/lib/learning-routes";
 
 import { browserStorage } from "@/shared/storage";
 import Tooltip from "@/shared/ui/Tooltip";
@@ -21,13 +21,14 @@ import {
   PanelRight,
   Sparkles,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
+import { GeogebraTabProvider } from "@/context/GeogebraTabContext";
+import { QuizFollowupProvider } from "@/context/QuizFollowupContext";
 import { SelectionSpeechToolbar } from "@/components/voice/SelectionSpeechToolbar";
 import { ChatViewerBridges } from "@/components/chat/home/ChatViewerBridges";
 import { buildSessionActivity } from "@/lib/session-activity";
-import { TurnNavigator } from "@/components/chat/home/TurnNavigator";
 import SessionViewerPanel, {
   type SessionViewerPanelHandle,
 } from "@/components/chat/home/LazySessionViewerPanel";
@@ -51,7 +52,6 @@ import { consumePendingPrompt } from "@/lib/pending-prompt";
 import { buildChatOutline, scrollToChatTurn } from "@/lib/chat-outline";
 import { buildConversationNotebookSave } from "@/lib/conversation-notebook-save";
 import {
-  masterySessionRoute,
   type MasteryMode,
 } from "@/lib/mastery-mode";
 import { workspaceActionNeedsConfiguration } from "@/lib/workspace-mode";
@@ -111,6 +111,11 @@ const MODE_PRESENTATION: Record<
       "Review re-tests what you have already mastered. Due items come first, but you can revisit anything.",
   },
 };
+
+const TurnNavigator = dynamic(
+  () => import("@/components/chat/home/TurnNavigator").then((module) => module.TurnNavigator),
+  { ssr: false },
+);
 
 const MasteryComposer = dynamic(
   () => import("./MasteryComposer").then(module => module.MasteryComposer),
@@ -175,16 +180,46 @@ function currentWaypoint(topic: MasteryTopic, fallback: string, t: Translate) {
   };
 }
 
-export function MasteryStudy({
-  pathId,
-  routeSessionId,
-  requestedMode = "study",
-}: {
+interface ScopedStudyChrome {
+  topic: MasteryTopic;
+  busy: boolean;
+  start: (prompt: string) => void;
+}
+
+interface StudyScope {
+  chapterId?: string;
+  reviewTargetId?: string;
+  title: string;
+  pointName?: string;
+  renderRail?: (topic: MasteryTopic, close?: () => void) => ReactNode;
+  renderHeader?: (props: ScopedStudyChrome) => ReactNode;
+  startPrompt?: string;
+}
+
+interface MasteryStudyProps {
   pathId: string;
   routeSessionId?: string;
   /** What a conversation opened here is for; ignored for an existing one. */
   requestedMode?: MasteryMode;
-}) {
+  scope?: StudyScope;
+}
+
+export function MasteryStudy(props: MasteryStudyProps) {
+  return (
+    <QuizFollowupProvider>
+      <GeogebraTabProvider>
+        <MasteryStudyContent {...props} />
+      </GeogebraTabProvider>
+    </QuizFollowupProvider>
+  );
+}
+
+function MasteryStudyContent({
+  pathId,
+  routeSessionId,
+  requestedMode = "study",
+  scope,
+}: MasteryStudyProps) {
   const { t } = useTranslation();
   const {
     state,
@@ -209,12 +244,17 @@ export function MasteryStudy({
     sessionError,
     sessionLoading,
     sessionMode,
+    sessionArchived,
+    sessionScoped,
   } = useMasteryStudySession(
     pathId,
     routeSessionId,
     requestedMode,
+    scope,
   );
   const hasMessages = state.messages.length > 0;
+  const scopeChanging = Boolean(scope?.reviewTargetId && state.masteryReviewTargetId !== scope.reviewTargetId);
+  const inputsDisabled = sessionLoading || scopeChanging || Boolean(sessionArchived);
   const prefillInputRef = useRef<((text: string) => void) | null>(null);
   const viewerPanelRef = useRef<SessionViewerPanelHandle | null>(null);
 
@@ -385,10 +425,11 @@ export function MasteryStudy({
   // held until the composer exists: on the first render this screen is still
   // waiting on the topic and has nothing to type into.
   useEffect(() => {
+    if (scope) return;
     const pending = consumePendingPrompt("mastery_path");
     // eslint-disable-next-line react-hooks/set-state-in-effect
     if (pending) setPendingPrompt(pending);
-  }, []);
+  }, [scope]);
 
   useEffect(() => {
     if (!pendingPrompt || !prefillInputRef.current) return;
@@ -404,7 +445,7 @@ export function MasteryStudy({
   // call costs nothing but the offer.
   const [askHint, setAskHint] = useState("");
   useEffect(() => {
-    if (state.isStreaming || sessionLoading || sessionError) return;
+    if (scope || state.isStreaming || sessionLoading || sessionError) return;
     let cancelled = false;
     void fetchMasteryAskHint(pathId, state.sessionId ?? "")
       .then((hint) => {
@@ -418,6 +459,7 @@ export function MasteryStudy({
     };
   }, [
     pathId,
+    scope,
     sessionError,
     sessionLoading,
     state.isStreaming,
@@ -466,12 +508,12 @@ export function MasteryStudy({
   const submit = useCallback(
     (value: string) => {
       const content = value.trim();
-      if (!content || state.isStreaming || sessionLoading || sessionError)
+      if (!content || state.isStreaming || inputsDisabled || sessionError)
         return false;
       sendMessage(content);
       return true;
     },
-    [sendMessage, sessionError, sessionLoading, state.isStreaming],
+    [inputsDisabled, sendMessage, sessionError, state.isStreaming],
   );
 
   // Answering a question card starts the next turn: posing the question ended
@@ -482,7 +524,7 @@ export function MasteryStudy({
   const answerMasteryQuestion = useCallback(
     (answer: { questionId: string; text: string; answers?: Array<{ questionId: string; text: string }> }) => {
       const text = answer.text.trim();
-      if (!text || state.isStreaming || sessionLoading || sessionError) {
+      if (!text || state.isStreaming || inputsDisabled || sessionError) {
         return false;
       }
       sendMessage(text, undefined, undefined, undefined, undefined, {
@@ -498,7 +540,7 @@ export function MasteryStudy({
     [
       sendMessage,
       sessionError,
-      sessionLoading,
+      inputsDisabled,
       shouldAutoScrollRef,
       state.isStreaming,
     ],
@@ -508,7 +550,7 @@ export function MasteryStudy({
   // path, so a question left open is the one the tutor poses again next round.
   const skipMasteryQuestion = useCallback(
     (questionId: string) => {
-      if (!questionId || state.isStreaming || sessionLoading || sessionError) {
+      if (!questionId || state.isStreaming || inputsDisabled || sessionError) {
         return false;
       }
       sendMessage(
@@ -525,7 +567,7 @@ export function MasteryStudy({
     [
       sendMessage,
       sessionError,
-      sessionLoading,
+      inputsDisabled,
       shouldAutoScrollRef,
       state.isStreaming,
       t,
@@ -545,7 +587,7 @@ export function MasteryStudy({
 
   useMasteryOpening({
     pathId,
-    topicReady: Boolean(topic),
+    topicReady: Boolean(topic) && !scope && !sessionScoped,
     hasMessages,
     sessionLoading,
     sessionError,
@@ -618,7 +660,13 @@ export function MasteryStudy({
   }
 
   const displayName = topicDisplayName(topic, t);
-  const waypoint = currentWaypoint(topic, displayName, t);
+  const chapter = topic.map.modules.find((entry) => entry.id === scope?.chapterId);
+  const scopedPoint = chapter?.knowledge_points.find((entry) => entry.unlock_status === "unlocked");
+  const waypoint = scope
+    ? { id: scopedPoint?.id ?? "", name: scope.pointName || scopedPoint?.name || scope.title }
+    : currentWaypoint(topic, displayName, t);
+  const showRail = !scope || Boolean(scope.renderRail);
+  const firstStudyChapter = topic.map.modules.find((entry) => entry.unlock_status === "unlocked") ?? topic.map.modules[0];
   const completed = topic.map.counts.mastered;
   const total = topic.map.counts.total;
 
@@ -681,15 +729,15 @@ export function MasteryStudy({
             fix that for me" — and that question can only be asked by someone
             who can see the other two exist. */}
         <PageBarSlot name="actions" className="contents">
-        <ModeSwitch
+        {!scope && !sessionScoped && <ModeSwitch
           mode={sessionMode}
           onSelect={changeMode}
           disabled={state.isStreaming || modeBusy || sessionLoading}
           className="shrink-0"
-        />
+        />}
 
         <div className="flex shrink-0 items-center gap-1.5 pl-2">
-          <button
+          {showRail && <button
             ref={outlineButtonRef}
             type="button"
             onClick={() => setOutlineSheetOpen(true)}
@@ -700,7 +748,7 @@ export function MasteryStudy({
             className="flex h-8 w-8 items-center justify-center rounded-lg text-[var(--muted-foreground)] transition-colors hover:bg-[var(--muted)]/60 hover:text-[var(--foreground)] xl:!hidden"
           >
             <ListTree className="h-4 w-4" />
-          </button>
+          </button>}
           <Tooltip label={t("Save to Notebook")}>
             <button
               type="button"
@@ -737,21 +785,24 @@ export function MasteryStudy({
       </header>
 
       <div className="flex min-h-0 flex-1">
-        <aside
+        {showRail && <aside
           className={`hidden shrink-0 overflow-y-auto transition-[width] duration-200 xl:block ${
             outlineOpen ? "w-[252px] px-5 py-5" : "w-9"
           }`}
         >
-          <StudyOutline
+          {scope?.renderRail ? (outlineOpen ? scope.renderRail(topic, toggleOutline) : (
+            <button type="button" className="p-2" onClick={toggleOutline} aria-label={t("Show outline")}><ListTree className="h-4 w-4" /></button>
+          )) : <StudyOutline
             topic={topic}
             currentPointId={waypoint.id}
             justMasteredId={celebration?.pointId ?? null}
             collapsed={!outlineOpen}
             onToggleCollapsed={toggleOutline}
-          />
-        </aside>
+          />}
+        </aside>}
 
         <section className="flex min-w-0 flex-1 flex-col bg-[var(--background)]">
+          {scope?.renderHeader?.({ topic, busy: inputsDisabled || state.isStreaming, start: submit })}
           <div className="relative min-h-0 flex-1">
             <div
               ref={messagesContainerRef}
@@ -773,7 +824,7 @@ export function MasteryStudy({
                     question "have we started learning yet?" is asked by
                     someone scrolled halfway down, not by someone looking at a
                     blank screen. */}
-                {MODE_PRESENTATION[sessionMode].noteKey && (
+                {!scope && MODE_PRESENTATION[sessionMode].noteKey && (
                   <p className="mb-6 rounded-xl bg-[rgb(var(--dt-ink,55_53_47)/0.035)] px-3.5 py-2.5 text-[12px] leading-5 text-[var(--muted-foreground)]">
                     {t(MODE_PRESENTATION[sessionMode].noteKey)}
                   </p>
@@ -799,6 +850,14 @@ export function MasteryStudy({
                       {t("Start a new session")}
                     </Link>
                   </div>
+                ) : !hasMessages && scope?.startPrompt ? (
+                  <div className="flex min-h-56 items-center justify-center">
+                    <button type="button" disabled={inputsDisabled || state.isStreaming}
+                      className="rounded-xl bg-[var(--primary)] px-4 py-2 text-sm font-medium text-[var(--primary-foreground)] disabled:opacity-50"
+                      onClick={() => startFromPrompt(scope.startPrompt ?? "")}>
+                      {t("Start this review")}
+                    </button>
+                  </div>
                 ) : !hasMessages ? (
                   // Reached only when nothing was sent for the learner — a
                   // study conversation, or an opening the send refused. It
@@ -819,7 +878,7 @@ export function MasteryStudy({
                       {t(MODE_PRESENTATION[sessionMode].emptyBodyKey)}
                     </p>
                     <div className="mt-7 grid w-full gap-2 sm:grid-cols-3">
-                      {STARTERS[sessionMode].map((starter) => {
+                      {!sessionArchived && STARTERS[sessionMode].map((starter) => {
                         const Icon = starter.icon;
                         const label = t(starter.key);
                         return (
@@ -861,7 +920,9 @@ export function MasteryStudy({
                           </p>
                         </div>
                         <Link
-                          href={masterySessionRoute(pathId, "study")}
+                          href={firstStudyChapter
+                            ? masteryChapterRoute(pathId, firstStudyChapter.id)
+                            : masteryTopicRoute(pathId)}
                           className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg bg-[var(--primary)] px-3.5 text-[13px] font-medium text-[var(--primary-foreground)] transition hover:opacity-90"
                         >
                           {t("Start learning")}
@@ -875,18 +936,18 @@ export function MasteryStudy({
                       sessionId={state.sessionId}
                       language={state.language}
                       onCopyAssistantMessage={copyAssistantMessage}
-                      onRegenerateMessage={regenerateLastMessage}
+                      onRegenerateMessage={sessionArchived ? undefined : regenerateLastMessage}
                       canResendLastTurn={state.lastTurnFailed}
                       onResendLastTurn={resendLastMessage}
                       onDeleteTurn={deleteTurn}
                       onDiscardFailedSubmission={discardFailedSubmission}
                       onRetryFailedSubmission={retryFailedSubmission}
                       selectedBranches={state.selectedBranches}
-                      onEditMessage={editMessage}
+                      onEditMessage={sessionArchived ? undefined : editMessage}
                       onSwitchBranch={switchBranch}
                       onSubmitUserReply={submitUserReply}
-                      onAnswerMasteryQuestion={answerMasteryQuestion}
-                      onSkipMasteryQuestion={skipMasteryQuestion}
+                      onAnswerMasteryQuestion={sessionArchived ? undefined : answerMasteryQuestion}
+                      onSkipMasteryQuestion={sessionArchived ? undefined : skipMasteryQuestion}
                       onChallengeMasteryQuestion={(questionId) => {
                         if (state.isStreaming || sessionLoading || sessionError) return false;
                         sendMessage(t('Please review assessment {{questionId}} against its original source evidence. If it is unsupported, invalidate it and recompute learning state. Do not grant mastery merely because I challenged it.', { questionId }));
@@ -922,7 +983,7 @@ export function MasteryStudy({
             <SelectionSpeechToolbar rootRef={messagesContainerRef} />
           </div>
 
-          {!sessionError && (
+          {!sessionError && !sessionArchived && (
             <div
               ref={composerBoxRef}
               className="shrink-0 bg-[var(--background)]"
@@ -932,7 +993,7 @@ export function MasteryStudy({
                   waypoint: waypoint.name,
                 })}
                 askHint={askHint}
-                disabled={sessionLoading}
+                disabled={inputsDisabled}
                 prefillInputRef={prefillInputRef}
               />
             </div>
@@ -955,13 +1016,13 @@ export function MasteryStudy({
             aria-label={t("Outline")}
             className="absolute inset-y-0 left-0 w-[280px] max-w-[86vw] overflow-y-auto bg-[var(--background)] px-5 py-5 shadow-xl"
           >
-            <StudyOutline
+            {scope?.renderRail ? scope.renderRail(topic, () => setOutlineSheetOpen(false)) : <StudyOutline
               topic={topic}
               currentPointId={waypoint.id}
               justMasteredId={celebration?.pointId ?? null}
               collapsed={false}
               onToggleCollapsed={closeOutlineSheet}
-            />
+            />}
           </div>
         </div>
       )}

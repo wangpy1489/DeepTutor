@@ -21,6 +21,13 @@ export function bookRoute(bookId?: string | null, pageId?: string | null, worksp
 export function masteryTopicRoute(pathId: string, workspaceId = activeWorkspaceId()): string {
   return inWorkspace(`${MASTERY_HOME}/${segment(pathId)}`, workspaceId)
 }
+export function masteryChapterRoute(pathId: string, chapterId: string, workspaceId = activeWorkspaceId()): string {
+  return inWorkspace(`${masteryTopicRoute(pathId, "")}/chapters/${segment(chapterId)}`, workspaceId);
+}
+export function masteryReviewRoute(pathId: string, kpId?: string, workspaceId = activeWorkspaceId()): string {
+  const query = kpId ? `?${new URLSearchParams({ point: kpId })}` : "";
+  return inWorkspace(`${masteryTopicRoute(pathId, "")}/review${query}`, workspaceId);
+}
 export function masterySessionsRoute(pathId: string, query?: URLSearchParams, workspaceId = activeWorkspaceId()): string {
   const suffix = query?.toString()
   return inWorkspace(`${masteryTopicRoute(pathId, "")}/sessions${suffix ? `?${suffix}` : ''}`, workspaceId)

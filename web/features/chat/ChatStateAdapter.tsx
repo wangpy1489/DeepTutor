@@ -240,6 +240,8 @@ export interface ChatState {
    *  picks the tutor's prompt block and narrows its tool surface, so a session
    *  that changed it mid-way would hand itself tools its kind withholds. */
   masterySessionMode: string | null;
+  masteryModuleId: string | null;
+  masteryReviewTargetId: string | null;
   workspaceId: string | null;
   /** Session-level persona preference; "" = Default (no persona). Applies
    *  to every following message until changed (persisted on the session). */
@@ -287,6 +289,8 @@ export interface SessionConfiguration {
   knowledgeBases?: string[];
   masteryPathId?: string | null;
   masterySessionMode?: string | null;
+  masteryModuleId?: string | null;
+  masteryReviewTargetId?: string | null;
   noteDocumentId?: string | null;
   createTarget?: string | null;
   workspaceId?: string | null;
@@ -353,6 +357,8 @@ export interface MessageRequestSnapshot {
   readingReferences?: ReadingReferencePayload[];
   masteryPathId?: string;
   masterySessionMode?: string;
+  masteryModuleId?: string;
+  masteryReviewTargetId?: string;
   masteryAnswer?: { question_id: string; text: string };
   masterySkip?: { question_id: string };
   timedMediaId?: string;
@@ -445,6 +451,8 @@ interface SessionSnapshot {
   llmSelection?: LLMSelection | null;
   masteryPathId?: string | null;
   masterySessionMode?: string | null;
+  masteryModuleId?: string | null;
+  masteryReviewTargetId?: string | null;
   noteDocumentId?: string | null;
   createTarget?: string | null;
   workspaceId?: string | null;
@@ -576,6 +584,8 @@ function createSessionEntry(
     llmSelection: null,
     masteryPathId: null,
     masterySessionMode: null,
+    masteryModuleId: null,
+    masteryReviewTargetId: null,
     noteDocumentId: null,
     createTarget: null,
     workspaceId: activeWorkspaceId() || null,
@@ -741,6 +751,8 @@ function applySessionConfiguration(
       configuration.masterySessionMode !== undefined
         ? configuration.masterySessionMode
         : session.masterySessionMode,
+    masteryModuleId: configuration.masteryModuleId === undefined ? session.masteryModuleId : configuration.masteryModuleId,
+    masteryReviewTargetId: configuration.masteryReviewTargetId === undefined ? session.masteryReviewTargetId : configuration.masteryReviewTargetId,
     noteDocumentId:
       configuration.noteDocumentId !== undefined
         ? configuration.noteDocumentId
@@ -1446,6 +1458,8 @@ function reduce(state: ProviderState, action: Action): ProviderState {
               action.masterySessionMode !== undefined
                 ? action.masterySessionMode
                 : existing.masterySessionMode,
+            masteryModuleId: action.masteryModuleId === undefined ? existing.masteryModuleId : action.masteryModuleId,
+            masteryReviewTargetId: action.masteryReviewTargetId === undefined ? existing.masteryReviewTargetId : action.masteryReviewTargetId,
             noteDocumentId:
               action.noteDocumentId !== undefined
                 ? action.noteDocumentId
@@ -2926,6 +2940,8 @@ export function ChatStateAdapterProvider({
           typeof session.preferences?.mastery_session_mode === "string"
             ? session.preferences.mastery_session_mode
             : null,
+        masteryModuleId: session.preferences?.mastery_module_id ?? null,
+        masteryReviewTargetId: session.preferences?.mastery_review_target_id ?? null,
         noteDocumentId:
           typeof session.preferences?.note_document_id === "string"
             ? session.preferences.note_document_id || null
@@ -3154,6 +3170,8 @@ export function ChatStateAdapterProvider({
       const effectiveMasterySessionMode =
         exactReplay ? (replaySnapshot?.masterySessionMode ?? null) :
         replaySnapshot?.masterySessionMode ?? session.masterySessionMode;
+      const effectiveMasteryModuleId = replaySnapshot?.masteryModuleId ?? (exactReplay ? null : session.masteryModuleId);
+      const effectiveMasteryReviewTargetId = replaySnapshot?.masteryReviewTargetId ?? (exactReplay ? null : session.masteryReviewTargetId);
       const effectiveLanguage =
         replaySnapshot?.language ??
         session.replyLanguageOverride ??
@@ -3302,6 +3320,8 @@ export function ChatStateAdapterProvider({
         ...(effectiveMasterySessionMode
           ? { masterySessionMode: effectiveMasterySessionMode }
           : {}),
+        ...(effectiveMasteryModuleId ? { masteryModuleId: effectiveMasteryModuleId } : {}),
+        ...(effectiveMasteryReviewTargetId ? { masteryReviewTargetId: effectiveMasteryReviewTargetId } : {}),
         ...(options?.masteryAnswer ? { masteryAnswer: options.masteryAnswer } : {}),
         ...(options?.noteGeneration ? { noteGeneration: options.noteGeneration } : {}),
         ...(options?.masterySkip ? { masterySkip: options.masterySkip } : {}),
@@ -3470,6 +3490,8 @@ export function ChatStateAdapterProvider({
         readingReferences: effectiveReadingReferences,
         masteryPathId: effectiveMasteryPathId || null,
         masterySessionMode: effectiveMasterySessionMode || null,
+        masteryModuleId: effectiveMasteryModuleId,
+        masteryReviewTargetId: effectiveMasteryReviewTargetId,
         // A note companion's conversation stays bound to its page for every
         // turn, regenerations included: the binding is the session's, not the
         // request's.
@@ -3871,6 +3893,8 @@ export function ChatStateAdapterProvider({
       llmSelection: current.llmSelection,
       masteryPathId: current.masteryPathId,
       masterySessionMode: current.masterySessionMode,
+      masteryModuleId: current.masteryModuleId,
+      masteryReviewTargetId: current.masteryReviewTargetId,
       noteDocumentId: current.noteDocumentId,
       createTarget: current.createTarget,
       workspaceId: current.workspaceId,

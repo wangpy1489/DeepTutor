@@ -84,6 +84,8 @@ _REPLAY_SNAPSHOT_FIELDS: dict[str, str] = {
     "note_generation": "noteGeneration",
     "mastery_path_id": "masteryPathId",
     "mastery_session_mode": "masterySessionMode",
+    "mastery_module_id": "masteryModuleId",
+    "mastery_review_target_id": "masteryReviewTargetId",
     "mastery_answer": "masteryAnswer",
     "mastery_skip": "masterySkip",
     "reading_material_id": "readingMaterialId",
@@ -511,11 +513,68 @@ class TurnRequestPreparer:
             from deeptutor.capabilities.mastery.mode import enforced_mode
 
             mastery_session_mode = enforced_mode(raw_mastery_mode)
+        scoped_role = None
+        mastery_module_id = None
+        review_target = None
+        if mastery_binding is not None:
+            from deeptutor.learning.policy import (
+                chapter_unlock_state,
+                find_knowledge_point,
+                is_mastered,
+            )
+            from deeptutor.learning.storage import LearningStore
+
+            learning_store = LearningStore()
+            scoped = await asyncio.to_thread(learning_store.get_session_binding, session["id"])
+            if scoped and scoped["session_role"] != "legacy":
+                if scoped["path_id"] != mastery_path_id or scoped["archived_at"] is not None:
+                    raise RuntimeError(
+                        "This Mastery session is archived or belongs to a different Learning Path."
+                    )
+                scoped_role = mastery_session_mode = scoped["session_role"]
+                mastery_module_id = scoped["module_id"] or None
+                if payload.get("mastery_module_id") not in (None, "", mastery_module_id):
+                    raise RuntimeError("This Study Thread belongs to a different Chapter.")
+                progress = await asyncio.to_thread(learning_store.load, mastery_path_id)
+                if progress is None:
+                    raise RuntimeError("The Learning Path is unavailable.")
+                if scoped_role == "study":
+                    chapter = chapter_unlock_state(progress).get(mastery_module_id)
+                    if chapter is None or chapter["unlock_status"] == "locked":
+                        raise RuntimeError(
+                            "Complete the preceding Chapter before starting this Chapter."
+                        )
+                if scoped_role == "review":
+                    review_target = payload.get("mastery_review_target_id") or preferences.get(
+                        "mastery_review_target_id"
+                    )
+                    pending = await asyncio.to_thread(
+                        learning_store.get_active_interaction,
+                        mastery_path_id,
+                        session_id=session["id"],
+                    )
+                    if pending is not None:
+                        if review_target and review_target != pending.question.knowledge_point_id:
+                            raise RuntimeError(
+                                "Finish or skip the pending Review question before changing KnowledgePoints."
+                            )
+                        review_target = pending.question.knowledge_point_id
+                    if review_target:
+                        point, _, _ = find_knowledge_point(progress, review_target)
+                        if point is None or not is_mastered(progress, point):
+                            raise RuntimeError("Review requires a mastered KnowledgePoint.")
+            elif payload.get("mastery_module_id") or payload.get("mastery_review_target_id"):
+                raise RuntimeError(
+                    "Open a Study Thread or Review Session before selecting a Chapter or Review target."
+                )
         payload = {
             **payload,
             "mastery_path_id": mastery_path_id,
             "mastery_path_lease_managed": mastery_lease_managed,
             "mastery_session_mode": mastery_session_mode,
+            "mastery_session_role": scoped_role,
+            "mastery_module_id": mastery_module_id,
+            "mastery_review_target_id": review_target,
         }
         # Persona is a session-level preference (mirrors llm_selection): an
         # explicit ``persona`` key in the payload — including an empty string,
@@ -791,6 +850,8 @@ class TurnRequestPreparer:
             # opened and must survive every later turn that does not restate it.
             if mastery_session_mode:
                 preference_update["mastery_session_mode"] = mastery_session_mode
+            if scoped_role == "review":
+                preference_update["mastery_review_target_id"] = review_target
         if workspace_mode == WORKSPACE_MODE_READING and reading_workspace_id:
             preference_update.update(
                 {
@@ -1222,6 +1283,13 @@ class TurnRequestPreparer:
                 overrides.get("mastery_session_mode")
                 if "mastery_session_mode" in overrides
                 else preferences.get("mastery_session_mode")
+            ),
+            "mastery_module_id": snapshot.get("masteryModuleId"),
+            "mastery_review_target_id": (
+                overrides.get("mastery_review_target_id")
+                if "mastery_review_target_id" in overrides
+                else snapshot.get("masteryReviewTargetId")
+                or preferences.get("mastery_review_target_id")
             ),
             # The create-mode chip is a durable session preference like
             # persona, but — unlike persona — ordinary chat turns always send

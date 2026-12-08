@@ -1073,6 +1073,9 @@ class TurnExecutor:
                     # to reach the turn context, not just the payload. Raw:
                     # "never recorded" is a distinct state from any mode.
                     "mastery_session_mode": payload.get("mastery_session_mode"),
+                    "mastery_session_role": payload.get("mastery_session_role"),
+                    "mastery_module_id": payload.get("mastery_module_id"),
+                    "mastery_review_target_id": payload.get("mastery_review_target_id"),
                     # The ruling this turn opened with, when it opened with one.
                     # The tutor reads it as a seed rather than grading again.
                     "mastery_card_grade": mastery_card_grade or {},
@@ -1354,6 +1357,19 @@ class TurnExecutor:
             await self._publish_live_event(execution, pending_done_event)
             stream_done_sent = True
             await self._flush_buffered_events(execution)
+            if turn_status == "completed" and payload.get("mastery_session_role") == "study":
+                from deeptutor.learning.storage import LearningStore
+                from deeptutor.learning.study_brief import schedule_study_brief_distillation
+
+                schedule_study_brief_distillation(
+                    LearningStore(),
+                    self.store,
+                    payload["mastery_path_id"],
+                    session_id,
+                    turn_id,
+                    llm_config,
+                    assistant_message_id=assistant_message_id,
+                )
             if not is_regenerate and turn_status == "completed":
                 # Title generation is post-turn metadata. Keep it after DONE
                 # so the composer and duration clock stop as soon as the

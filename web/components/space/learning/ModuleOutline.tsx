@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
@@ -22,8 +23,11 @@ import {
 
 import { knowledgeTypeLabel, topicDisplayName, type Translate } from "./format";
 import { ObjectiveDetail } from "./ObjectiveDetail";
+import { masteryChapterRoute } from "@/lib/learning-routes";
+import { rubricCaption } from "./RubricChecklist";
 
 function statusLabel(point: MapKnowledgePoint, t: Translate) {
+  if (point.rubric) return rubricCaption(point.rubric, t);
   if (point.mastery_source === "learner") return t("Marked as known");
   if (point.status === "mastered") return t("Mastered");
   if (point.status === "learning") return t("In progress");
@@ -123,6 +127,20 @@ export function ModuleOutline({
                   {module.mastered}/{module.total}
                 </span>
               </div>
+              {module.unlock_status && (
+                <div className="flex items-center gap-3 px-2.5 pb-2 text-xs">
+                  <progress className="h-1.5 w-24 accent-[var(--primary)]" value={module.mastered} max={module.total || 1} aria-label={t("Chapter progress")} />
+                  {module.unlock_status === "locked" ? (
+                    <span className="flex items-center gap-1 text-[var(--muted-foreground)]">
+                      <LockKeyhole className="h-3 w-3" /> {t("Complete {{name}} first", { name: module.blocking_chapter_name })}
+                    </span>
+                  ) : (
+                    <Link className="font-medium text-[var(--primary)] hover:underline" href={masteryChapterRoute(topic.path_id, module.id)}>
+                      {module.unlock_status === "mastered" ? t("Revisit chapter") : t("Study chapter")}
+                    </Link>
+                  )}
+                </div>
+              )}
               {/* The ability this module delivers. A bare noun tells a learner
                   nothing about why these waypoints belong together, and this
                   sentence is also the contract the tutor may revise them
@@ -141,11 +159,13 @@ export function ModuleOutline({
                   <li key={point.id}>
                     <button
                       type="button"
+                      disabled={point.unlock_status === "locked"}
+                      aria-label={point.unlock_status === "locked" ? `${point.name}. ${t("Complete {{name}} first", { name: point.blocking_kp_name || module.blocking_chapter_name })}` : undefined}
                       onClick={() => onSelect(selected ? null : point.id)}
                       aria-pressed={selected}
                       className="dt-panel-row"
                     >
-                      <StatusMark point={point} />
+                      {point.unlock_status === "locked" ? <LockKeyhole className="h-4 w-4 shrink-0" /> : <StatusMark point={point} />}
                       <span
                         className={`min-w-0 flex-1 truncate text-[13px] ${
                           point.status === "new"

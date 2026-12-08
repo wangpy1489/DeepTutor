@@ -16,7 +16,7 @@ test("workspace owns one runtime and Reading does not nest another", () => {
 
 test("Mastery study inherits the workspace runtime without nesting", () => {
   assert.doesNotMatch(
-    source("app/(workspace)/learning/mastery/[pathId]/sessions/layout.tsx"),
+    source("app/(workspace)/learning/mastery/layout.tsx"),
     /ChatRuntimeProvider/,
   );
 });
