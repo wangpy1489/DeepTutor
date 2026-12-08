@@ -1,17 +1,20 @@
 name: Fork Docker Release (GHCR)
 
-# Builds and publishes the production DeepTutor image to GHCR when the
-# `release` branch is updated (or when triggered manually).
+# Builds and publishes the production DeepTutor image to GHCR when a
+# release tag (`release`, `release-*`, or `v*`) is pushed (or on manual dispatch).
 #
 # Image: ghcr.io/wangpy1489/deeptutor
 # Tags:
-#   - release (on pushes to the `release` branch)
+#   - <git-tag> (e.g. v1.7.5-ppy.1, release-20261208, or release)
+#   - release (updated on every release tag push)
 #   - sha-<short-sha> (immutable commit tag for rollback)
 
 on:
   push:
-    branches:
-      - release
+    tags:
+      - "release"
+      - "release-*"
+      - "v*"
   workflow_dispatch:
 
 concurrency:
@@ -48,7 +51,9 @@ jobs:
         with:
           images: ghcr.io/wangpy1489/deeptutor
           tags: |
+            type=ref,event=tag
             type=ref,event=branch
+            type=raw,value=release,enable=${{ startsWith(github.ref, 'refs/tags/') }}
             type=sha,prefix=sha-
 
       - name: Build and push
