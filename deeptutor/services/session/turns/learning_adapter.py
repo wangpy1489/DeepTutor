@@ -358,7 +358,15 @@ class LearningTurnAdapter:
 
         try:
             service = await asyncio.to_thread(LearningService)
-            active = await asyncio.to_thread(service.store.get_active_interaction, path_id)
+            binding = await asyncio.to_thread(
+                service.store.get_session_binding, execution.session_id
+            )
+            scope = (
+                execution.session_id if binding and binding["session_role"] != "legacy" else None
+            )
+            active = await asyncio.to_thread(
+                service.store.get_active_interaction, path_id, session_id=scope
+            )
             if active is None or active.interaction_id != question_id:
                 # Already answered, already skipped, or superseded. Nothing to
                 # drop, and nothing the card can be told that it does not
@@ -368,6 +376,7 @@ class LearningTurnAdapter:
                 _mastery_path_id=path_id,
                 _session_id=execution.session_id,
                 _turn_id=execution.turn_id,
+                _expected_question_id=question_id,
             )
         except Exception:
             logger.warning(

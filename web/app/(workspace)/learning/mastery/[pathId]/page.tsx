@@ -3,7 +3,7 @@
 import { PageBarSlot } from "@/components/layout/PageChrome";
 import { PageContainer, PAGE_DESCRIPTION_CLASS } from '@/components/layout/FeaturePage'
 import { scopedUrl } from "@/lib/workspace-scope";
-import { MASTERY_HOME, masterySessionRoute as existingMasterySessionRoute, masterySessionsRoute } from "@/lib/learning-routes";
+import { MASTERY_HOME, masterySessionRoute as existingMasterySessionRoute, masteryChapterRoute, masteryReviewRoute } from "@/lib/learning-routes";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
@@ -38,7 +38,6 @@ import { EditTopicMaterialsDialog } from "@/components/space/learning/EditTopicM
 import { LearningBoard } from "@/components/space/learning/LearningBoard";
 import {
   topicDisplayName,
-  type Translate,
 } from "@/components/space/learning/format";
 import { PathTitle } from "@/components/space/learning/PathTitle";
 import { MasteryPathCrumb } from "@/components/layout/instance-crumbs";
@@ -65,6 +64,8 @@ import {
   type ReviewStrategyInput,
   type TopicSession,
 } from "@/lib/learning-api";
+import { saveMasteryRubricSettings } from "@/lib/mastery-workspace-api";
+import { notify } from "@/lib/notifications";
 import { setPendingPrompt } from "@/lib/pending-prompt";
 import { NEXT_CTA_LABELS, NEXT_LABELS } from "@/components/space/learning/next-step-copy";
 
@@ -378,23 +379,24 @@ export default function MasteryTopicPage() {
     }
   };
 
-  const startBoardTutoring = (knowledgePointName: string) => {
-    setPendingPrompt(
-      `Please tutor me on: ${knowledgePointName}. Start with a quick check of what I already know, then guide me step by step.`,
-      "mastery_path",
-    );
-    router.push(masterySessionsRoute(pathId));
+  const startBoardTutoring = (chapterId: string) => {
+    router.push(masteryChapterRoute(pathId, chapterId));
   };
 
-  const startReview = (objectiveId: string, knowledgePointName: string) => {
-    setPendingPrompt(
-      masteryOpeningMessage("review", t as Translate, {
-        dueTitles: [knowledgePointName],
-      }),
-      masteryOpeningScope(pathId, "review"),
-    );
-    setSelectedId(objectiveId);
-    router.push(masterySessionRoute(pathId, "review"));
+  const startReview = (objectiveId: string) => {
+    router.push(masteryReviewRoute(pathId, objectiveId));
+  };
+
+  const [streakBusy, setStreakBusy] = useState(false);
+  const changePassStreak = async (streak: number) => {
+    setStreakBusy(true);
+    try {
+      setTopic(await saveMasteryRubricSettings(pathId, streak));
+    } catch (error) {
+      notify(error instanceof Error ? error.message : t("The mastery settings could not be saved"), { tone: "error" });
+    } finally {
+      setStreakBusy(false);
+    }
   };
 
   if (loading && !topic) {
@@ -434,10 +436,17 @@ export default function MasteryTopicPage() {
   const pendingSessionId =
     topic.next.session_id ||
     sessions.find((session) => session.has_pending_question)?.session_id;
-  const continuationSessionId =
-    topic.next.action === "answer_pending"
-      ? pendingSessionId
-      : sessions[0]?.session_id;
+  const nextChapter =
+    topic.map.modules.find((chapter) => chapter.unlock_status === "unlocked") ??
+    topic.map.modules.find((chapter) => chapter.unlock_status === "mastered");
+  const continueHref =
+    topic.next.action === "review"
+      ? masteryReviewRoute(pathId)
+      : topic.next.action === "answer_pending" && pendingSessionId
+        ? existingMasterySessionRoute(pathId, pendingSessionId)
+        : nextChapter
+          ? masteryChapterRoute(pathId, nextChapter.id)
+          : masterySessionRoute(pathId, "outline");
 
   return (
     // One screen, not a scroll. A goal's dashboard answers "where am I and
@@ -588,25 +597,7 @@ export default function MasteryTopicPage() {
             </button>
           ) : (
             <Link
-              onClick={() => {
-                if (topic.next.action === "review") {
-                  setPendingPrompt(
-                    masteryOpeningMessage("review", t as Translate, {
-                      dueTitles: topic.next.knowledge_point_name
-                        ? [topic.next.knowledge_point_name]
-                        : [],
-                    }),
-                    masteryOpeningScope(pathId, "review"),
-                  );
-                }
-              }}
-              href={
-                topic.next.action === "review"
-                  ? masterySessionRoute(pathId, "review")
-                  : continuationSessionId
-                    ? existingMasterySessionRoute(pathId, continuationSessionId)
-                    : masterySessionsRoute(pathId)
-              }
+              href={continueHref}
               className="inline-flex h-9 shrink-0 items-center justify-center gap-1.5 rounded-lg bg-[var(--primary)] px-3.5 text-[13px] font-medium text-[var(--primary-foreground)] transition hover:opacity-90"
             >
               {nextCta
@@ -735,6 +726,22 @@ export default function MasteryTopicPage() {
                   <Loader2 className="h-5 w-5 animate-spin text-[var(--muted-foreground)]" />
                 </div>
               )}
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2 py-2 text-xs">
+                <Link href={masteryReviewRoute(pathId)} className="font-medium text-[var(--primary)] hover:underline">
+                  {t("Review Hub")} · {t("{{count}} due for review", { count: topic.map.due_reviews ?? 0 })}
+                </Link>
+                <label className="flex items-center gap-2">
+                  {t("Required independent streak")}
+                  <select
+                    className="rounded border border-[var(--border)] bg-[var(--background)] px-2 py-1"
+                    value={topic.rubric_settings?.quantitative_pass_streak ?? 2}
+                    disabled={streakBusy}
+                    onChange={(event) => void changePassStreak(Number(event.target.value))}
+                  >
+                    {[1, 2, 3].map((count) => <option key={count} value={count}>{count}</option>)}
+                  </select>
+                </label>
               </div>
               <ReviewTrail
                 key={pathId}

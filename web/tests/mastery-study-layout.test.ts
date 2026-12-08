@@ -13,12 +13,11 @@ function source(file: string): string {
  * Missing the provider makes an existing assistant message throw during
  * render, before the bare `/sessions` route can initialise its new session.
  */
-test("the mastery study route provides every shared chat viewer context", () => {
+test("the shared mastery conversation provides its chat viewer contexts on every route", () => {
   const layout = source("app/(workspace)/layout.tsx");
-  const sessionLayout = source("app/(workspace)/learning/mastery/[pathId]/sessions/layout.tsx");
-  assert.doesNotMatch(sessionLayout, /ChatRuntimeProvider|ReadingProvider|WatchingProvider/);
-  assert.match(sessionLayout, /<QuizFollowupProvider>/);
-  assert.match(sessionLayout, /<GeogebraTabProvider>/);
+  const study = source("components/space/learning/MasteryStudy.tsx");
+  assert.doesNotMatch(study, /ChatRuntimeProvider|ReadingProvider|WatchingProvider/);
+  assert.match(study, /<QuizFollowupProvider>\s*<GeogebraTabProvider>\s*<MasteryStudyContent/);
   const response = source("components/common/AssistantResponse.tsx");
 
   assert.match(response, /useReading\(\)/);

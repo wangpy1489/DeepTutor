@@ -40,9 +40,11 @@ from deeptutor.learning.models import (
     ReadingLearningRecords,
     ReadingProgressRecord,
     ReviewStrategyTemplate,
+    SessionRole,
     TopicMetadata,
     TopicSource,
 )
+from deeptutor.learning.policy import preserve_legacy_mastery
 from deeptutor.services.file_io import atomic_write_text as _atomic_write_text
 from deeptutor.services.path_service import get_path_service
 
@@ -106,6 +108,24 @@ class PathLeaseConflictError(LearningStoreError):
             f"Mastery path {lease.path_id!r} is active in session {lease.session_id!r} "
             f"(turn {lease.turn_id!r})"
         )
+
+
+def _active_interaction_row(conn, path_id: str, session_id: str | None):
+    return conn.execute(
+        """
+        SELECT activity.* FROM mastery_interactions AS activity
+        LEFT JOIN mastery_path_sessions AS membership
+            ON membership.path_id = activity.path_id AND membership.session_id = activity.session_id
+        WHERE activity.path_id = ?
+          AND activity.status IN ('registered', 'awaiting_input', 'answered')
+          AND (
+            (? IS NOT NULL AND activity.session_id = ?)
+            OR (? IS NULL AND COALESCE(membership.session_role, 'legacy') = 'legacy')
+          )
+        ORDER BY activity.created_at DESC LIMIT 1
+        """,
+        (path_id, session_id, session_id, session_id),
+    ).fetchone()
 
 
 class LearningTransaction:
@@ -297,17 +317,40 @@ class LearningTransaction:
         ).fetchone()
         return self._interaction_from_row(row)
 
-    def active_interaction(self) -> MasteryInteraction | None:
-        placeholders = ",".join("?" for _ in _ACTIVE_INTERACTION_STATES)
+    def session_binding(self, session_id: str) -> dict | None:
         row = self._conn.execute(
-            f"""
-            SELECT * FROM mastery_interactions
-            WHERE path_id = ? AND status IN ({placeholders})
-            ORDER BY created_at DESC LIMIT 1
-            """,  # nosec B608 - placeholders is a generated "?,?" list; every value is bound
-            (self.progress.book_id, *_ACTIVE_INTERACTION_STATES),
+            """
+            SELECT path_id, session_id, session_role, module_id, archived_at
+            FROM mastery_path_sessions WHERE session_id = ?
+            """,
+            (session_id,),
         ).fetchone()
-        return self._interaction_from_row(row)
+        return dict(row) if row else None
+
+    def active_chapter_session(self, module_id: str) -> str | None:
+        row = self._conn.execute(
+            """
+            SELECT session_id FROM mastery_path_sessions
+            WHERE path_id = ? AND module_id = ? AND session_role = 'study' AND archived_at IS NULL
+            """,
+            (self.progress.book_id, module_id),
+        ).fetchone()
+        return str(row["session_id"]) if row else None
+
+    def active_interactions(self) -> list[MasteryInteraction]:
+        rows = self._conn.execute(
+            """
+            SELECT * FROM mastery_interactions
+            WHERE path_id = ? AND status IN ('registered', 'awaiting_input', 'answered')
+            """,
+            (self.progress.book_id,),
+        )
+        return [self._interaction_from_row(row) for row in rows]
+
+    def active_interaction(self, *, session_id: str | None = None) -> MasteryInteraction | None:
+        return self._interaction_from_row(
+            _active_interaction_row(self._conn, self.progress.book_id, session_id)
+        )
 
     def put_interaction(self, interaction: MasteryInteraction) -> None:
         if interaction.path_id != self.progress.book_id:
@@ -564,9 +607,6 @@ class LearningStore:
                     );
                     CREATE INDEX IF NOT EXISTS idx_mastery_interactions_path
                         ON mastery_interactions(path_id, created_at DESC);
-                    CREATE UNIQUE INDEX IF NOT EXISTS uq_mastery_one_active_interaction
-                        ON mastery_interactions(path_id)
-                        WHERE status IN ('registered', 'awaiting_input', 'answered');
 
                     CREATE TABLE IF NOT EXISTS mastery_events (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -674,6 +714,7 @@ class LearningStore:
                     """
                 )
                 self._converge_single_membership(conn)
+                self._migrate_scoped_sessions(conn)
                 # V2 metadata is a persisted part of every topic, not a
                 # runtime-only fallback. Existing V1 paths receive neutral,
                 # deterministic metadata during schema initialization; their
@@ -725,6 +766,51 @@ class LearningStore:
                 conn.commit()
             self._initialized = True
             _initialized_db_paths.add(db_path)
+
+    @staticmethod
+    def _migrate_scoped_sessions(conn: sqlite3.Connection) -> None:
+        name = "v3_scoped_sessions_and_interactions"
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            if not conn.execute(
+                "SELECT 1 FROM mastery_schema_migrations WHERE name = ?", (name,)
+            ).fetchone():
+                columns = {
+                    row["name"] for row in conn.execute("PRAGMA table_info(mastery_path_sessions)")
+                }
+                if "session_role" not in columns:
+                    conn.execute(
+                        "ALTER TABLE mastery_path_sessions ADD COLUMN session_role TEXT NOT NULL DEFAULT 'legacy'"
+                    )
+                if "module_id" not in columns:
+                    conn.execute(
+                        "ALTER TABLE mastery_path_sessions ADD COLUMN module_id TEXT NOT NULL DEFAULT ''"
+                    )
+                if "archived_at" not in columns:
+                    conn.execute("ALTER TABLE mastery_path_sessions ADD COLUMN archived_at REAL")
+                conn.execute(
+                    """
+                    CREATE UNIQUE INDEX IF NOT EXISTS uq_mastery_active_chapter_study
+                    ON mastery_path_sessions(path_id, module_id)
+                    WHERE session_role = 'study' AND archived_at IS NULL
+                    """
+                )
+                conn.execute("DROP INDEX IF EXISTS uq_mastery_one_active_interaction")
+                conn.execute(
+                    """
+                    CREATE UNIQUE INDEX IF NOT EXISTS uq_mastery_one_active_interaction_per_session
+                    ON mastery_interactions(path_id, session_id)
+                    WHERE status IN ('registered', 'awaiting_input', 'answered')
+                    """
+                )
+                conn.execute(
+                    "INSERT INTO mastery_schema_migrations(name, applied_at) VALUES (?, ?)",
+                    (name, time.time()),
+                )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
 
     @staticmethod
     def _converge_single_membership(conn: sqlite3.Connection) -> None:
@@ -802,6 +888,7 @@ class LearningStore:
     @staticmethod
     def _progress_from_row(row: sqlite3.Row) -> LearningProgress:
         progress = LearningProgress.model_validate(json.loads(row["state_json"]))
+        preserve_legacy_mastery(progress)
         progress.version = int(row["revision"])
         return progress
 
@@ -994,6 +1081,7 @@ class LearningStore:
         try:
             data = json.loads(legacy_text)
             progress = LearningProgress.model_validate(data)
+            preserve_legacy_mastery(progress)
             if progress.book_id != path_id:
                 raise ValueError(
                     f"Legacy mastery path id mismatch: expected {path_id!r}, "
@@ -1873,7 +1961,17 @@ class LearningStore:
 
     # ---- explicit path/session ownership ---------------------------------
 
-    def bind_session(self, path_id: str, session_id: str, *, owns_path: bool = False) -> None:
+    def bind_session(
+        self,
+        path_id: str,
+        session_id: str,
+        *,
+        owns_path: bool = False,
+        session_role: SessionRole | None = None,
+        module_id: str = "",
+        reopen: bool = False,
+        previous_session_id: str | None = None,
+    ) -> None:
         """Make ``path_id`` the one path this conversation is on.
 
         Membership is exclusive and always current: a conversation that moves
@@ -1888,6 +1986,10 @@ class LearningStore:
         session_id = str(session_id or "").strip()
         if not session_id:
             raise ValueError("session_id must not be empty")
+        if session_role not in (None, "legacy", "outline", "study", "review"):
+            raise ValueError("Unknown session role")
+        if (session_role == "study") != bool(module_id):
+            raise ValueError("A Study Thread requires a Chapter")
         now = time.time()
         current_revision = 0
         released_path_id = ""
@@ -1896,9 +1998,18 @@ class LearningStore:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 previous = conn.execute(
-                    "SELECT path_id FROM mastery_path_sessions WHERE session_id = ?",
+                    "SELECT * FROM mastery_path_sessions WHERE session_id = ?",
                     (session_id,),
                 ).fetchone()
+                if previous is not None and previous["session_role"] != "legacy":
+                    if previous["path_id"] != path_id or (
+                        session_role is not None
+                        and (previous["session_role"], previous["module_id"])
+                        != (session_role, module_id)
+                    ):
+                        raise LearningStoreError(
+                            "A scoped session cannot change its Chapter, role or path"
+                        )
                 if previous is not None and str(previous["path_id"]) != path_id:
                     released_path_id = str(previous["path_id"])
                     conn.execute(
@@ -1938,16 +2049,42 @@ class LearningStore:
                         """,
                         (path_id, now),
                     )
-                conn.execute(
-                    """
-                    INSERT INTO mastery_path_sessions (
-                        path_id, session_id, created_at, last_seen_at
-                    ) VALUES (?, ?, ?, ?)
-                    ON CONFLICT(path_id, session_id) DO UPDATE SET
-                        last_seen_at = excluded.last_seen_at
-                    """,
-                    (path_id, session_id, now, now),
-                )
+                if session_role == "study" and reopen and previous_session_id is not None:
+                    current = conn.execute(
+                        """
+                        SELECT session_id FROM mastery_path_sessions
+                        WHERE path_id = ? AND module_id = ? AND session_role = 'study'
+                          AND archived_at IS NULL
+                        """,
+                        (path_id, module_id),
+                    ).fetchone()
+                    if current is None or current["session_id"] != previous_session_id:
+                        raise LearningStoreError("This Chapter's active Study Thread has changed")
+                if session_role in {"study", "review"} and previous is None:
+                    if session_role == "review" or reopen:
+                        conn.execute(
+                            """
+                            UPDATE mastery_path_sessions SET archived_at = ?
+                            WHERE path_id = ? AND session_role = ? AND module_id = ?
+                              AND archived_at IS NULL
+                            """,
+                            (now, path_id, session_role, module_id),
+                        )
+                try:
+                    conn.execute(
+                        """
+                        INSERT INTO mastery_path_sessions (
+                            path_id, session_id, created_at, last_seen_at, session_role, module_id
+                        ) VALUES (?, ?, ?, ?, COALESCE(?, 'legacy'), ?)
+                        ON CONFLICT(path_id, session_id) DO UPDATE SET
+                            last_seen_at = excluded.last_seen_at
+                        """,
+                        (path_id, session_id, now, now, session_role, module_id),
+                    )
+                except sqlite3.IntegrityError as exc:
+                    raise LearningStoreError(
+                        "This Chapter already has an active Study Thread"
+                    ) from exc
                 if owns_path:
                     # Granted once and never transferred: a path has exactly
                     # one creator, whatever conversations pass through later.
@@ -1984,6 +2121,57 @@ class LearningStore:
                 "session.released",
                 scope=self.event_scope,
             )
+
+    def get_session_binding(self, session_id: str) -> dict | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT path_id, session_id, session_role, module_id, archived_at
+                FROM mastery_path_sessions WHERE session_id = ?
+                """,
+                (session_id,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def list_scoped_sessions(
+        self, path_id: str, *, session_role: SessionRole, module_id: str = ""
+    ) -> list[dict]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT path_id, session_id, session_role, module_id, archived_at
+                FROM mastery_path_sessions
+                WHERE path_id = ? AND session_role = ? AND module_id = ?
+                ORDER BY last_seen_at DESC
+                """,
+                (self._validate_id(path_id), session_role, module_id),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def list_chapter_sessions(self, path_id: str, module_id: str) -> list[dict]:
+        return self.list_scoped_sessions(path_id, session_role="study", module_id=module_id)
+
+    def get_active_chapter_session(self, path_id: str, module_id: str) -> str | None:
+        return next(
+            (
+                row["session_id"]
+                for row in self.list_chapter_sessions(path_id, module_id)
+                if row["archived_at"] is None
+            ),
+            None,
+        )
+
+    def archive_review_session(self, path_id: str, session_id: str) -> bool:
+        with self._connect() as conn:
+            result = conn.execute(
+                """
+                UPDATE mastery_path_sessions SET archived_at = ?
+                WHERE path_id = ? AND session_id = ? AND session_role = 'review'
+                  AND archived_at IS NULL
+                """,
+                (time.time(), self._validate_id(path_id), session_id),
+            )
+        return bool(result.rowcount)
 
     def list_session_ids(self, path_id: str) -> list[str]:
         path_id = self._validate_id(path_id)
@@ -2064,6 +2252,17 @@ class LearningStore:
                     (session_id, session_id),
                 ).fetchall()
                 conn.execute("DELETE FROM mastery_path_leases WHERE session_id = ?", (session_id,))
+                conn.execute(
+                    """
+                    UPDATE mastery_interactions SET status = 'abandoned', updated_at = ?
+                    WHERE session_id = ? AND status IN ('registered', 'awaiting_input', 'answered')
+                      AND path_id IN (
+                          SELECT path_id FROM mastery_path_sessions
+                          WHERE session_id = ? AND session_role <> 'legacy'
+                      )
+                    """,
+                    (time.time(), session_id, session_id),
+                )
                 conn.execute(
                     "DELETE FROM mastery_path_sessions WHERE session_id = ?", (session_id,)
                 )
@@ -2213,19 +2412,13 @@ class LearningStore:
             ).fetchone()
         return LearningTransaction._interaction_from_row(row)
 
-    def get_active_interaction(self, path_id: str) -> MasteryInteraction | None:
+    def get_active_interaction(
+        self, path_id: str, *, session_id: str | None = None
+    ) -> MasteryInteraction | None:
         path_id = self._validate_id(path_id)
         self._import_legacy_if_needed(path_id)
-        placeholders = ",".join("?" for _ in _ACTIVE_INTERACTION_STATES)
         with self._connect() as conn:
-            row = conn.execute(
-                f"""
-                SELECT * FROM mastery_interactions
-                WHERE path_id = ? AND status IN ({placeholders})
-                ORDER BY created_at DESC LIMIT 1
-                """,  # nosec B608 - placeholders is a generated "?,?" list; every value is bound
-                (path_id, *_ACTIVE_INTERACTION_STATES),
-            ).fetchone()
+            row = _active_interaction_row(conn, path_id, session_id)
         return LearningTransaction._interaction_from_row(row)
 
     def list_interactions(self, path_id: str, *, limit: int = 200) -> list[MasteryInteraction]:
@@ -2249,6 +2442,25 @@ class LearningStore:
             ).fetchall()
         interactions = (LearningTransaction._interaction_from_row(row) for row in rows)
         return [interaction for interaction in interactions if interaction is not None]
+
+    def recent_study_prompts(self, path_id: str, kp_id: str) -> list[str]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT json_extract(activity.question_json, '$.prompt') AS prompt
+                FROM mastery_interactions AS activity
+                LEFT JOIN mastery_path_sessions AS membership
+                  ON membership.path_id = activity.path_id AND membership.session_id = activity.session_id
+                WHERE activity.path_id = ? AND activity.status = 'graded'
+                  AND json_extract(activity.question_json, '$.knowledge_point_id') = ?
+                  AND json_array_length(activity.question_json, '$.questions') = 0
+                  AND COALESCE(json_extract(activity.result_json, '$.voided'), 0) = 0
+                  AND COALESCE(membership.session_role, 'legacy') <> 'review'
+                ORDER BY activity.created_at DESC, activity.rowid DESC LIMIT 5
+                """,
+                (self._validate_id(path_id), kp_id),
+            ).fetchall()
+        return [str(row["prompt"])[:400] for row in rows if row["prompt"]]
 
     def list_assessment_records(
         self,
@@ -2314,6 +2526,18 @@ class LearningStore:
                 ),
             ).fetchall()
         return [{**dict(row), "path_revision": revision} for row in rows]
+
+    def study_brief_requests(self, path_id: str, turn_id: str) -> list[str]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT DISTINCT json_extract(payload_json, '$.knowledge_point_id') AS point
+                FROM mastery_events
+                WHERE path_id = ? AND turn_id = ? AND event_type = 'study_brief.requested'
+                """,
+                (self._validate_id(path_id), turn_id),
+            ).fetchall()
+        return [str(row["point"]) for row in rows if row["point"]]
 
     def list_events(self, path_id: str, *, after_revision: int = 0) -> list[MasteryEvent]:
         path_id = self._validate_id(path_id)

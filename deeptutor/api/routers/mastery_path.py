@@ -35,7 +35,7 @@ from deeptutor.learning.objective_relations import (
     normalize_refs,
 )
 from deeptutor.learning.service import LearningService
-from deeptutor.learning.storage import LearningConflictError, LearningStore
+from deeptutor.learning.storage import LearningConflictError, LearningStore, LearningStoreError
 from deeptutor.learning.topic_generation import MAX_MODULE_LIMIT
 from deeptutor.services.settings.interface_settings import get_response_language
 from deeptutor.services.workspace.knowledge import knowledge_base_ref_available
@@ -303,6 +303,7 @@ class EditTopicSourcesRequest(BaseModel):
 
 
 class LearnerOverrideRequest(BaseModel):
+    chapter_id: str | None = None
     mastered: bool
     note: str = Field(default="", max_length=500)
 
@@ -386,6 +387,7 @@ def _review_queue(progress, *, now: float | None = None) -> list[dict]:
             "retrievability": round(scheduler.retrievability(task.state, now=moment), 3),
             "desired_retention": task.state.desired_retention,
             "lapse_count": task.state.lapse_count,
+            "last_review_at": task.state.last_review_at,
             "recent_failure": bool(
                 task.state.consecutive_wrong
                 or any(
@@ -486,6 +488,7 @@ def _topic_payload_from_snapshot(
         "map": learning_policy.map_summary(projected, now=moment),
         "reviews": _review_queue(projected, now=moment),
         "review_settings": _review_settings_payload(progress),
+        "rubric_settings": {"quantitative_pass_streak": progress.quantitative_pass_streak},
         # Who this goal is for. Null until intake has happened, which is also
         # what the dashboard renders as "not asked yet".
         "learner_profile": (
@@ -508,12 +511,22 @@ def _topic_payload(store: LearningStore, path_id: str) -> dict:
     active_interaction = (
         store.get_active_interaction(path_id) if progress.pending_question is not None else None
     )
-    return _topic_payload_from_snapshot(
+    payload = _topic_payload_from_snapshot(
         progress,
         topic,
         len(store.list_session_ids(path_id)),
         active_interaction,
     )
+    _add_chapter_sessions(store, path_id, payload["map"])
+    return payload
+
+
+def _add_chapter_sessions(store: LearningStore, path_id: str, summary: dict) -> None:
+    for chapter in summary["modules"]:
+        threads = store.list_chapter_sessions(path_id, chapter["id"])
+        active, archived = _split_sessions(threads)
+        chapter["active_session_id"] = active["session_id"] if active else None
+        chapter["archived_session_count"] = len(archived)
 
 
 # ── Endpoints ────────────────────────────────────────────────────────────────
@@ -669,6 +682,291 @@ async def create_topic(body: ConfirmTopicRequest):
 async def get_topic(path_id: str):
     _validate_book_id(path_id)
     return await asyncio.to_thread(_topic_payload, LearningStore(), path_id)
+
+
+class OpenChapterRequest(BaseModel):
+    reopen: bool = False
+    previous_session_id: str | None = None
+
+
+class OpenReviewRequest(BaseModel):
+    target_kp_id: str | None = None
+    queue_ids: list[str] = Field(default_factory=list, max_length=200)
+
+
+class StudyBriefNotesRequest(BaseModel):
+    learner_notes: str = Field(max_length=1000)
+
+
+class RubricSettingsRequest(BaseModel):
+    quantitative_pass_streak: StrictInt = Field(ge=1, le=3)
+
+
+async def _load_scoped_progress(path_id: str) -> tuple[LearningStore, LearningProgress]:
+    _validate_book_id(path_id)
+    store = LearningStore()
+    progress = await asyncio.to_thread(store.load, path_id)
+    if progress is None:
+        raise HTTPException(status_code=404, detail="Learning Path not found")
+    return store, progress
+
+
+def _split_sessions(rows: list[dict]) -> tuple[dict | None, list[dict]]:
+    active = next((row for row in rows if row["archived_at"] is None), None)
+    return active, [row for row in rows if row["archived_at"] is not None]
+
+
+async def _new_scoped_session(
+    store, path_id, title, role, *, module_id="", target=None, queue_ids=None, **options
+):
+    from deeptutor.services.session import get_session_store
+
+    sessions = get_session_store()
+    session = await sessions.create_session(title=title)
+    session_id = session["id"]
+    try:
+        await sessions.update_session_preferences(
+            session_id,
+            {
+                "workspace_mode": "mastery_path",
+                "mastery_path_id": path_id,
+                "mastery_session_mode": role,
+                "mastery_module_id": module_id or None,
+                "mastery_review_target_id": target,
+                "mastery_review_queue_ids": queue_ids or [],
+            },
+        )
+        await asyncio.to_thread(
+            store.bind_session,
+            path_id,
+            session_id,
+            session_role=role,
+            module_id=module_id,
+            **options,
+        )
+    except Exception:
+        with suppress(Exception):
+            await sessions.delete_session(session_id)
+        raise
+    return await asyncio.to_thread(store.get_session_binding, session_id)
+
+
+async def _chapter_payload(store, progress, module_id):
+    chapter = next(
+        (row for row in learning_policy.map_summary(progress)["modules"] if row["id"] == module_id),
+        None,
+    )
+    if chapter is None:
+        raise HTTPException(status_code=404, detail="Chapter not found")
+    if chapter["unlock_status"] == "locked":
+        raise HTTPException(
+            status_code=409, detail={"message": "Chapter is locked", "chapter": chapter}
+        )
+    rows = await asyncio.to_thread(store.list_chapter_sessions, progress.book_id, module_id)
+    active, archived = _split_sessions(rows)
+    pending = (
+        await asyncio.to_thread(
+            store.get_active_interaction, progress.book_id, session_id=active["session_id"]
+        )
+        if active
+        else None
+    )
+    return {
+        "active_session": active,
+        "archived_sessions": archived,
+        "chapter": chapter,
+        "unlock_status": chapter["unlock_status"],
+        "next": learning_policy.next_objective(
+            progress,
+            scope_mode="study",
+            scope_module_id=module_id,
+            pending_session_id=active["session_id"] if active else "",
+            active_interaction=pending,
+        ).to_dict(),
+    }
+
+
+@router.get("/topics/{path_id}/chapters/{module_id}/session")
+async def chapter_session(path_id: str, module_id: str):
+    store, progress = await _load_scoped_progress(path_id)
+    return await _chapter_payload(store, progress, module_id)
+
+
+@router.post("/topics/{path_id}/chapters/{module_id}/session")
+async def open_chapter_session(path_id: str, module_id: str, body: OpenChapterRequest):
+    store, progress = await _load_scoped_progress(path_id)
+    current = await _chapter_payload(store, progress, module_id)
+    if current["active_session"] and not body.reopen:
+        return current
+    try:
+        await _new_scoped_session(
+            store,
+            path_id,
+            current["chapter"]["name"],
+            "study",
+            module_id=module_id,
+            reopen=body.reopen,
+            previous_session_id=body.previous_session_id,
+        )
+    except LearningStoreError:
+        # Another request can win the race to create or reopen this Chapter.
+        current = await _chapter_payload(store, progress, module_id)
+        if not current["active_session"]:
+            raise
+        return current
+    return await _chapter_payload(store, progress, module_id)
+
+
+@router.get("/topics/{path_id}/review/hub")
+async def review_hub(path_id: str):
+    store, progress = await _load_scoped_progress(path_id)
+    now = time.time()
+    scheduled = {
+        item["knowledge_point_id"]: item
+        for item in _review_queue(_read_projection(progress, now=now), now=now)
+    }
+    queue = []
+    by_chapter: dict[str, int] = {}
+    for chapter in progress.modules:
+        for kp in chapter.knowledge_points:
+            if not learning_policy.is_mastered(progress, kp):
+                continue
+            queue.append(
+                {
+                    "due": False,
+                    "due_at": None,
+                    "forgetting_risk": None,
+                    "retrievability": None,
+                    **scheduled.get(kp.id, {}),
+                    "knowledge_point_id": kp.id,
+                    "knowledge_point_name": kp.name,
+                    "module_id": chapter.id,
+                    "module_name": chapter.name,
+                    "has_study_brief": bool(
+                        kp.id in progress.study_briefs
+                        or kp.id in progress.lesson_evidence
+                        or kp.id in progress.explained_objectives
+                    ),
+                }
+            )
+            by_chapter[chapter.id] = by_chapter.get(chapter.id, 0) + 1
+    queue.sort(key=lambda item: (not item["due"], -(item["forgetting_risk"] or 0)))
+    rows = await asyncio.to_thread(store.list_scoped_sessions, path_id, session_role="review")
+    active, archived = _split_sessions(rows)
+    if active:
+        from deeptutor.services.session import get_session_store
+
+        saved = await get_session_store().get_session(active["session_id"])
+        pending = await asyncio.to_thread(
+            store.get_active_interaction,
+            path_id,
+            session_id=active["session_id"],
+        )
+        active["target_kp_id"] = (
+            pending.question.knowledge_point_id
+            if pending
+            else (saved or {}).get("preferences", {}).get("mastery_review_target_id")
+        )
+        active["queue_ids"] = (
+            (saved or {}).get("preferences", {}).get("mastery_review_queue_ids", [])
+        )
+        active["pending_question_id"] = pending.interaction_id if pending else None
+        latest = {}
+        for evidence in progress.learning_evidence:
+            if evidence.review_only and evidence.session_id == active["session_id"]:
+                latest[evidence.knowledge_point_id] = {
+                    "result": evidence.result,
+                    "at": evidence.timestamp,
+                }
+        active["completed"] = latest
+    return {
+        "queue": queue,
+        "active_session": active,
+        "archived_sessions": archived,
+        "stats": {
+            "due_count": sum(item["due"] for item in queue),
+            "mastered_count": len(queue),
+            "by_chapter": by_chapter,
+        },
+    }
+
+
+@router.post("/topics/{path_id}/review/session")
+async def open_review_session(path_id: str, body: OpenReviewRequest):
+    store, progress = await _load_scoped_progress(path_id)
+    if body.target_kp_id:
+        kp, _, _ = learning_policy.find_knowledge_point(progress, body.target_kp_id)
+        if kp is None or not learning_policy.is_mastered(progress, kp):
+            raise HTTPException(status_code=409, detail="Review requires a mastered KnowledgePoint")
+    eligible = {
+        kp.id
+        for chapter in progress.modules
+        for kp in chapter.knowledge_points
+        if learning_policy.is_mastered(progress, kp)
+    }
+    queue_ids = list(
+        dict.fromkeys(kp_id for kp_id in [body.target_kp_id, *body.queue_ids] if kp_id in eligible)
+    )
+    session = await _new_scoped_session(
+        store,
+        path_id,
+        "Review",
+        "review",
+        target=body.target_kp_id,
+        queue_ids=queue_ids,
+    )
+    return {
+        "active_session": {**session, "target_kp_id": body.target_kp_id, "queue_ids": queue_ids}
+    }
+
+
+@router.post("/topics/{path_id}/review/session/{session_id}/archive")
+async def archive_review_session(path_id: str, session_id: str):
+    store, _ = await _load_scoped_progress(path_id)
+    binding = await asyncio.to_thread(store.get_session_binding, session_id)
+    if binding is None or binding["path_id"] != path_id or binding["session_role"] != "review":
+        raise HTTPException(status_code=404, detail="Review Session not found")
+    await asyncio.to_thread(store.archive_review_session, path_id, session_id)
+    return {"archived": True}
+
+
+@router.get("/topics/{path_id}/objectives/{kp_id}/brief")
+async def get_study_brief(path_id: str, kp_id: str):
+    from deeptutor.learning.study_brief import build_study_brief_view
+
+    store, progress = await _load_scoped_progress(path_id)
+    kp, _, _ = learning_policy.find_knowledge_point(progress, kp_id)
+    if kp is None:
+        raise HTTPException(status_code=404, detail="KnowledgePoint not found")
+    return await asyncio.to_thread(build_study_brief_view, progress, kp_id, store=store)
+
+
+@router.put("/topics/{path_id}/objectives/{kp_id}/brief/notes")
+async def save_study_brief_notes(path_id: str, kp_id: str, body: StudyBriefNotesRequest):
+    from deeptutor.learning.study_brief import build_study_brief_view
+
+    store, _ = await _load_scoped_progress(path_id)
+    try:
+        progress = await asyncio.to_thread(
+            LearningService(store).update_study_brief_notes,
+            path_id,
+            kp_id,
+            body.learner_notes,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="KnowledgePoint not found") from exc
+    return await asyncio.to_thread(build_study_brief_view, progress, kp_id, store=store)
+
+
+@router.put("/topics/{path_id}/rubric-settings")
+async def update_rubric_settings(path_id: str, body: RubricSettingsRequest):
+    store, _ = await _load_scoped_progress(path_id)
+    await asyncio.to_thread(
+        LearningService(store).update_quantitative_pass_streak,
+        path_id,
+        body.quantitative_pass_streak,
+    )
+    return await asyncio.to_thread(_topic_payload, store, path_id)
 
 
 @router.put("/topics/{path_id}/sources")
@@ -1020,17 +1318,23 @@ async def set_learner_override(
                 kp_id,
                 mastered=body.mastered,
                 note=body.note,
+                chapter_id=body.chapter_id,
             )
         except Exception as exc:
             from deeptutor.learning.service import MasteryInteractionError
 
             if isinstance(exc, MasteryInteractionError):
-                raise HTTPException(status_code=404, detail=str(exc)) from exc
+                raise HTTPException(
+                    status_code=404 if str(exc).startswith("Unknown objective") else 409,
+                    detail=str(exc),
+                ) from exc
             raise
+    summary = learning_policy.map_summary(progress)
+    await asyncio.to_thread(_add_chapter_sessions, LearningStore(), path_id, summary)
     return {
         "status": "ok",
         "path_revision": progress.version,
-        "map": learning_policy.map_summary(progress),
+        "map": summary,
     }
 
 
@@ -1075,6 +1379,9 @@ async def set_session_mode(path_id: str, session_id: str, body: SetSessionModeRe
         )
 
     store = LearningStore()
+    binding = await asyncio.to_thread(store.get_session_binding, session_id)
+    if binding and binding["session_role"] != "legacy":
+        raise HTTPException(status_code=409, detail="This session has a fixed role")
     progress = await asyncio.to_thread(store.load, path_id)
     has_outline = progress is not None and any(
         module.knowledge_points for module in progress.modules
@@ -1288,6 +1595,8 @@ async def get_progress_board(book_id: str):
                 "module_name": module["name"],
                 "status": kp["status"],
                 "mastery_level": kp["mastery"],
+                "rubric": kp["rubric"],
+                "unlock_status": kp["unlock_status"],
                 "next_review_at": due_by_kp.get(kp["id"]),
                 "position": {"column": module["order"], "row": index},
             }

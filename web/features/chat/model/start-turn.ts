@@ -39,6 +39,8 @@ export interface StartTurnInput {
   workspaceMode?: string | null;
   masteryPathId?: string | null;
   masterySessionMode?: string | null;
+  masteryModuleId?: string | null;
+  masteryReviewTargetId?: string | null;
   noteDocumentId?: string | null;
   noteGeneration?: { block_id: string; kind?: string } | null;
   /** Create mode: the artifact kind this turn authors towards, or null when

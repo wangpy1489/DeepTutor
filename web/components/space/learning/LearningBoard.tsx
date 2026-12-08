@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { rubricCaption } from "./RubricChecklist";
 import { useTranslation } from "react-i18next";
 import {
   BookOpen,
@@ -50,7 +51,7 @@ export function LearningBoard({
   modules: BoardModule[];
   revision: number;
   zh: boolean;
-  onStartTutoring: (knowledgePointName: string) => void;
+  onStartTutoring: (chapterId: string) => void;
 }) {
   const { t } = useTranslation();
   const scrollport = useRef<HTMLDivElement>(null);
@@ -147,7 +148,7 @@ export function LearningBoard({
                           {knowledgeTypeLabel(card.type, t)}
                         </span>
                         <span className="shrink-0 tabular-nums text-[var(--muted-foreground)]">
-                          {Math.round(card.mastery_level * 100)}%
+                          {card.rubric ? rubricCaption(card.rubric, t) : card.status === "mastered" ? t("Mastered") : t("In progress")}
                         </span>
                       </div>
                       {card.next_review_at && (
@@ -165,7 +166,8 @@ export function LearningBoard({
                             <ObjectiveDetail report={report} zh={zh} />
                             <button
                               type="button"
-                              onClick={() => onStartTutoring(card.name)}
+                              disabled={card.unlock_status === "locked"}
+                              onClick={() => onStartTutoring(card.module_id)}
                               className="mt-2 flex h-8 w-full items-center justify-center gap-1.5 rounded-lg bg-[var(--primary)] px-3 text-xs font-medium text-[var(--primary-foreground)] transition hover:opacity-90"
                             >
                               <MessageSquare className="h-3.5 w-3.5" />

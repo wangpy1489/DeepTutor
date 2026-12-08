@@ -1,8 +1,6 @@
-import { fireEvent, render, screen } from '@testing-library/react'
+import { render, screen } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
 import MasteryTopicPage from '@/app/(workspace)/learning/mastery/[pathId]/page'
-import { useMasteryOpening } from '@/hooks/useMasteryOpening'
-import type { MasteryMode } from '@/lib/mastery-mode'
 import { initI18n } from '@/i18n/init'
 
 initI18n('en')
@@ -34,34 +32,12 @@ vi.mock('@/hooks/useMasteryPathActivity', () => ({
 vi.mock('@/components/layout/instance-crumbs', () => ({ MasteryPathCrumb: () => null }))
 vi.mock('@/components/space/learning/SessionCamp', () => ({ SessionCamp: () => null }))
 
-function Opening({
-  pathId,
-  mode,
-  send,
-}: {
-  pathId: string
-  mode: MasteryMode
-  send: (s: string) => boolean
-}) {
-  useMasteryOpening({
-    pathId,
-    topicReady: true,
-    hasMessages: false,
-    sessionLoading: false,
-    sessionError: null,
-    sessionMode: mode,
-    isStreaming: false,
-    submit: send,
-  })
-  return null
-}
-
 describe('the topic review action', () => {
-  it('opens a new review when the most recent conversation designed the outline', async () => {
+  it('opens the dedicated Review Hub when the most recent conversation designed the outline', async () => {
     render(<MasteryTopicPage />)
     expect(await screen.findByRole('link', { name: 'Start this review' })).toHaveAttribute(
       'href',
-      '/learning/mastery/algebra/sessions?mode=review'
+      '/learning/mastery/algebra/review'
     )
   })
 
@@ -78,19 +54,4 @@ describe('the topic review action', () => {
     }
   })
 
-  it("only sends the selected topic's message in its review conversation", async () => {
-    const page = render(<MasteryTopicPage />)
-    const link = await screen.findByRole('link', { name: 'Start this review' })
-    link.addEventListener('click', e => e.preventDefault())
-    fireEvent.click(link)
-    page.unmount()
-    const send = vi.fn(() => true)
-    const draft = render(<Opening pathId="biology" mode="study" send={send} />)
-    expect(send).not.toHaveBeenCalled()
-    draft.rerender(<Opening pathId="algebra" mode="study" send={send} />)
-    expect(send).not.toHaveBeenCalled()
-    draft.rerender(<Opening pathId="algebra" mode="review" send={send} />)
-    expect(send).toHaveBeenCalledTimes(1)
-    expect(send).toHaveBeenCalledWith(expect.stringContaining('Quadratics'))
-  })
 })

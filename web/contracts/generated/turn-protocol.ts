@@ -49,8 +49,10 @@ export type Answers = {
 } | null;
 export type QuestionId = string;
 export type Text = string;
+export type MasteryModuleId = string | null;
 export type MasteryPathId = string | null;
 export type MasteryPathLeaseManaged = boolean;
+export type MasteryReviewTargetId = string | null;
 export type MasterySessionMode = string | null;
 export type QuestionId1 = string;
 export type Mcp = string[];
@@ -302,8 +304,10 @@ export interface StartTurnCommand {
   language?: Language;
   llm_selection?: LLMSelection | null;
   mastery_answer?: MasteryCardAnswer | null;
+  mastery_module_id?: MasteryModuleId;
   mastery_path_id?: MasteryPathId;
   mastery_path_lease_managed?: MasteryPathLeaseManaged;
+  mastery_review_target_id?: MasteryReviewTargetId;
   mastery_session_mode?: MasterySessionMode;
   mastery_skip?: MasteryCardSkip | null;
   mcp?: Mcp;

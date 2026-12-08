@@ -607,6 +607,9 @@ class TestTopicProductApi:
                 "last_message": "Look at the local slope.",
                 "pinned": True,
                 "archived": False,
+                "archived_at": None,
+                "session_role": "legacy",
+                "module_id": "",
                 "has_pending_question": False,
             }
         ]

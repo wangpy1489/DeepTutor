@@ -140,6 +140,35 @@ def _resolve_session_id(kwargs: dict[str, Any]) -> str:
     return str(kwargs.get("_session_id") or "").strip()
 
 
+def _active_question(service, path_id, kwargs):
+    session_id = _resolve_session_id(kwargs)
+    binding = service.store.get_session_binding(session_id) if session_id else None
+    if binding and binding["session_role"] != "legacy":
+        return service.store.get_active_interaction(path_id, session_id=session_id)
+    return service.store.get_active_interaction(path_id)
+
+
+def _scoped_step(service, progress, kwargs):
+    from deeptutor.capabilities.mastery.scope import session_step
+
+    session_id = _resolve_session_id(kwargs)
+    role = kwargs.get("_mastery_session_role")
+    module_id = kwargs.get("_mastery_module_id")
+    if session_id and not role:
+        binding = service.store.get_session_binding(session_id)
+        if binding and binding["session_role"] != "legacy":
+            role = binding["session_role"]
+            module_id = binding["module_id"]
+    return session_step(
+        service.store,
+        progress,
+        session_id,
+        role=role,
+        module_id=module_id,
+        review_target=kwargs.get("_mastery_review_target_id"),
+    )
+
+
 def _resolve_turn_id(kwargs: dict[str, Any]) -> str:
     return str(kwargs.get("_turn_id") or "").strip()
 
@@ -721,6 +750,20 @@ def _review_scope_refusal(
     objective would make it a study session wearing a review label, and the
     frontier would advance in a sitting the learner opened to consolidate.
     """
+    if progress is not None and kwargs.get("_mastery_session_role") in {"study", "review"}:
+        from deeptutor.learning.policy import kp_unlock_state
+
+        kp, module_id, _ = find_knowledge_point(progress, kp_id)
+        role = kwargs["_mastery_session_role"]
+        if role == "study" and kp and module_id == kwargs.get("_mastery_module_id"):
+            if kp_unlock_state(progress, module_id)[kp_id]["unlock_status"] != "locked":
+                return None
+        if role == "review" and kp and is_mastered(progress, kp):
+            if kwargs.get("_mastery_review_target_id") in (None, "", kp_id):
+                return None
+        return ToolResult(
+            content="This KnowledgePoint is unavailable in the current session.", success=False
+        )
     if enforced_mode(kwargs.get("_mastery_session_mode")) != REVIEW:
         return None
     if progress is None or not kp_id:
@@ -788,6 +831,18 @@ def _wrong_mode_result(tool_name: str, kwargs: dict[str, Any]) -> ToolResult | N
     # conversation never recorded a mode" into "study", and every pre-modes
     # conversation would lose ``mastery_build`` it has always been able to call.
     raw = kwargs.get("_mastery_session_mode")
+    if kwargs.get("_mastery_session_role") and tool_name in {
+        "mastery_defer_objective",
+        "mastery_mode",
+        "mastery_switch",
+        "mastery_leave",
+    }:
+        return ToolResult(
+            content="This session has a fixed role. Use the Chapter outline, Review Hub, or path overview.",
+            success=False,
+        )
+    if kwargs.get("_mastery_session_role") == "review" and tool_name == "mastery_note_explained":
+        return ToolResult(content="Give review feedback in the conversation.", success=False)
     if tool_is_allowed(tool_name, raw):
         return None
     return ToolResult(content=wrong_mode_message(tool_name, raw), success=False)
@@ -984,6 +1039,12 @@ class MasteryStatusTool(BaseTool):
                 },
                 meta_key="mastery_status",
             )
+        from deeptutor.learning.rubric import evaluate_rubric
+
+        step = _scoped_step(service, progress, kwargs)
+        point_id = step.knowledge_point_id
+        point, _, _ = find_knowledge_point(progress, point_id)
+        role = kwargs.get("_mastery_session_role")
         payload = {
             "status": "active",
             "path_revision": progress.version,
@@ -994,9 +1055,9 @@ class MasteryStatusTool(BaseTool):
             # What this conversation is doing right now. Reported so the tutor
             # reasons from the same fact its tool calls are checked against.
             "mode": normalize_mode(kwargs.get("_mastery_session_mode")),
-            "next": next_objective(progress).to_dict(),
+            "next": step.to_dict(),
             "map": map_summary(progress),
-            **_profile_status(progress, include_teaching_history=include_history),
+            **_profile_status(progress, point_id, include_teaching_history=include_history),
             "learning_stages": {
                 kp.id: learning_stage(progress, kp.id)
                 for module in progress.modules
@@ -1015,7 +1076,44 @@ class MasteryStatusTool(BaseTool):
             if progress
             else {},
         }
-        interaction = service.store.get_active_interaction(path_id)
+        if point:
+            payload["current_rubric"] = evaluate_rubric(progress, point).to_dict()
+        if role in {"study", "review"}:
+            overview = payload["map"]
+            overview.pop("due_reviews", None)
+            if role == "study":
+                overview["modules"] = [
+                    chapter
+                    for chapter in overview["modules"]
+                    if chapter["id"] == kwargs.get("_mastery_module_id")
+                ]
+            else:
+                from deeptutor.learning.policy import objective_report
+                from deeptutor.learning.study_brief import build_study_brief_view
+
+                overview["modules"] = [
+                    {
+                        **chapter,
+                        "knowledge_points": [
+                            kp for kp in chapter["knowledge_points"] if kp["id"] == point_id
+                        ],
+                    }
+                    for chapter in overview["modules"]
+                    if chapter["id"] == step.module_id
+                ]
+                if point:
+                    payload["study_brief"] = build_study_brief_view(
+                        progress, point_id, store=service.store
+                    )
+                    payload["review_state"] = objective_report(progress, point_id)["review"]
+            selected = {
+                kp["id"] for chapter in overview["modules"] for kp in chapter["knowledge_points"]
+            }
+            for field in ("learning_stages", "visual_requirements"):
+                payload[field] = {
+                    key: value for key, value in payload[field].items() if key in selected
+                }
+        interaction = _active_question(service, path_id, kwargs)
         if interaction is not None:
             pending_interaction: dict[str, Any] = {
                 "question_id": interaction.interaction_id,
@@ -1047,7 +1145,7 @@ class MasteryStatusTool(BaseTool):
             if session_id and interaction.session_id and interaction.session_id != session_id:
                 pending_interaction["instruction"] = EARLIER_CONVERSATION_INSTRUCTION
             payload["pending_interaction"] = pending_interaction
-        if kwargs.get("_working_brief"):
+        if kwargs.get("_working_brief") and not role:
             payload = self._working_brief(payload, progress)
         return _json_result(payload, meta_key="mastery_status")
 
@@ -1567,7 +1665,7 @@ class MasteryQuizTool(BaseTool):
                 or not isinstance(learner_message, str)
                 or request not in learner_message
             ):
-                active = service.store.get_active_interaction(path_id)
+                active = _active_question(service, path_id, kwargs)
                 session_id = _resolve_session_id(kwargs)
                 if active and session_id and active.session_id and active.session_id != session_id:
                     pending_action = "retain"
@@ -1663,7 +1761,11 @@ class MasteryQuizTool(BaseTool):
             from deeptutor.learning.semantic_assessment import AssessmentUnavailable, bind_questions
 
             try:
-                await bind_questions(service.store, progress, pending.questions or [pending])
+                questions = pending.questions or [pending]
+                if _mode_of(kwargs) == REVIEW:
+                    await bind_questions(service.store, progress, questions, is_review=True)
+                else:
+                    await bind_questions(service.store, progress, questions)
             except (AssessmentUnavailable, LessonUnavailable) as exc:
                 return ToolResult(content=str(exc), success=False)
         try:
@@ -1974,7 +2076,7 @@ class MasteryGradeTool(BaseTool):
         interaction = (
             service.store.get_interaction(path_id, submitted_question_id)
             if submitted_question_id
-            else service.store.get_active_interaction(path_id)
+            else _active_question(service, path_id, kwargs)
         )
         if interaction is not None and interaction.status == InteractionStatus.ANSWERED:
             # The pause/resume boundary already committed the learner's exact
@@ -2174,7 +2276,7 @@ class MasteryGradeTool(BaseTool):
             # mastered false, which is not a reading anyone can act on.
             "gate": gate,
             "mastered": mastered,
-            "next": next_objective(progress).to_dict(),
+            "next": _scoped_step(service, progress, kwargs).to_dict(),
             # The answer key, released to the learner's card now that the gate
             # has ruled — see ``build_grade_result``.
             "result": build_grade_result(
@@ -2298,7 +2400,7 @@ class MasteryGradeTool(BaseTool):
                 "replayed": replayed,
                 "path_revision": progress.version,
                 "result": group_result,
-                "next": next_objective(progress).to_dict(),
+                "next": _scoped_step(service, progress, kwargs).to_dict(),
                 "instruction": "Give explanatory feedback only for answered questions. Preserve independent results; the parent grants no extra mastery. If complete=false, unanswered children remain open. Continue at the requested pace and explain reported gaps; do not infer confusion from an unanswered item, invent replies or regrade committed answers. Keep qualitative gates and adapt teaching to the learner's needs.",
             },
             meta_key="mastery_grade",
@@ -2516,7 +2618,7 @@ class MasteryAssessTool(BaseTool):
             material_title=progress.name,
         )
         mastered = is_mastered(progress, kp)
-        next_step = next_objective(progress).to_dict()
+        next_step = _scoped_step(service, progress, kwargs).to_dict()
         payload = {
             "knowledge_point_id": kp_id,
             "path_revision": progress.version,
@@ -2598,14 +2700,18 @@ class MasterySkipQuestionTool(BaseTool):
         if _load_path(service, path_id) is None:
             return _no_built_path_result("mastery_skip_question")
 
-        interaction = service.store.get_active_interaction(path_id)
-        progress, skipped = service.abandon_active_question(path_id)
+        interaction = _active_question(service, path_id, kwargs)
+        progress, skipped = service.abandon_active_question(
+            path_id,
+            session_id=_resolve_session_id(kwargs),
+            question_id=kwargs.get("_expected_question_id", ""),
+        )
         payload = {
             "status": "skipped" if skipped else "no_pending_question",
             "skipped": skipped,
             "path_revision": progress.version,
             "question_id": interaction.interaction_id if interaction is not None else "",
-            "next": next_objective(progress).to_dict(),
+            "next": _scoped_step(service, progress, kwargs).to_dict(),
             "instruction": (
                 "The question was abandoned without an attempt or mastery credit. "
                 "Continue the objective from mastery_status.next and register a "
@@ -2724,7 +2830,7 @@ class MasteryRepairQuestionTool(BaseTool):
             "is_correct": details["is_correct"],
             "mastery": round(display_mastery(progress, kp), 3) if kp is not None else 0.0,
             "mastered": is_mastered(progress, kp) if kp is not None else False,
-            "next": next_objective(progress).to_dict(),
+            "next": _scoped_step(service, progress, kwargs).to_dict(),
             "instruction": (
                 "The invalid question no longer counts as learner error. "
                 "Continue from mastery_status.next."
@@ -2794,7 +2900,7 @@ class MasteryDeferObjectiveTool(BaseTool):
             "path_revision": progress.version,
             "mastered": is_mastered(progress, kp) if kp is not None else False,
             "abandoned_question": details["abandoned_question"],
-            "next": next_objective(progress).to_dict(),
+            "next": _scoped_step(service, progress, kwargs).to_dict(),
             "map": map_summary(progress),
             "instruction": (
                 "The objective is deferred, not mastered. Continue with "
@@ -3009,6 +3115,9 @@ class MasteryModeTool(BaseTool):
         )
 
     async def execute(self, **kwargs: Any) -> ToolResult:
+        refusal = _wrong_mode_result("mastery_mode", kwargs)
+        if refusal is not None:
+            return refusal
         path_id = _resolve_path_id(kwargs)
         if not path_id:
             return _no_path_result()
@@ -3029,9 +3138,9 @@ class MasteryModeTool(BaseTool):
         has_outline = progress is not None and any(
             module.knowledge_points for module in progress.modules
         )
-        refusal = admission_error(requested, has_outline=has_outline)
-        if refusal:
-            return ToolResult(content=refusal, success=False)
+        rejection = admission_error(requested, has_outline=has_outline)
+        if rejection:
+            return ToolResult(content=rejection, success=False)
 
         bind = kwargs.get("_bind_active_mode")
         if callable(bind):
@@ -3690,6 +3799,9 @@ class MasterySwitchTool(BaseTool):
         )
 
     async def execute(self, **kwargs: Any) -> ToolResult:
+        refusal = _wrong_mode_result("mastery_switch", kwargs)
+        if refusal is not None:
+            return refusal
         from deeptutor.capabilities.mastery.binding import (
             PathBindingError,
             rebind_active_path,
@@ -3744,6 +3856,9 @@ class MasteryLeaveTool(BaseTool):
         )
 
     async def execute(self, **kwargs: Any) -> ToolResult:
+        refusal = _wrong_mode_result("mastery_leave", kwargs)
+        if refusal is not None:
+            return refusal
         from deeptutor.capabilities.mastery.binding import (
             PathBindingError,
             leave_active_path,
@@ -4356,6 +4471,12 @@ class MasteryPrepareLessonTool(BaseTool):
         path_id = _resolve_path_id(kwargs)
         if not path_id:
             return _no_path_result()
+        if kwargs.get("_mastery_session_role") in {"study", "review"}:
+            refused = _review_scope_refusal(
+                kwargs, _load_path(service, path_id), str(kwargs.get("knowledge_point_id") or "")
+            )
+            if refused:
+                return refused
         try:
             from deeptutor.runtime.stream_bus import get_bus
 

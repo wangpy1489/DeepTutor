@@ -30,7 +30,16 @@ const messages = Array.from({ length: 52 }, (_, index) => {
   };
 });
 
-async function openSession(page: Page, sessionMessages = messages) {
+async function openSession(page: Page, sessionMessages = messages, entry: "legacy" | "chapter" | "review" = "legacy") {
+  const chapterId = "chapter-one";
+  const pointId = "point-one";
+  const mode = entry === "review" ? "review" : "study";
+  const chapter = {
+    id: chapterId, name: "Limits", objective: "", order: 0, mastered: 1, total: 1,
+    knowledge_points: [{ id: pointId, name: "One-sided limits", type: "concept", status: "mastered", unlock_status: "mastered" }],
+    unlock_status: "mastered",
+  };
+  const binding = { session_id: sessionId, session_role: entry === "legacy" ? "legacy" : mode, archived_at: null };
   await page.route("**/api/**", async (route) => {
     const pathname = new URL(route.request().url()).pathname;
     const fixtures: Record<string, unknown> = {
@@ -56,17 +65,30 @@ async function openSession(page: Page, sessionMessages = messages) {
         metadata: {},
         sources: [],
         next: {},
-        map: { modules: [], counts: { mastered: 0, total: 1 } },
+        path_revision: 1,
+        map: { modules: entry === "legacy" ? [] : [chapter], counts: { mastered: entry === "legacy" ? 0 : 1, total: 1 } },
         reviews: [],
       },
-      [`/api/mastery-paths/topics/${pathId}/sessions`]: { sessions: [{ session_id: sessionId }] },
+      [`/api/mastery-paths/topics/${pathId}/sessions`]: { sessions: [binding] },
+      [`/api/mastery-paths/topics/${pathId}/chapters/${chapterId}/session`]: {
+        active_session: binding, archived_sessions: [], chapter,
+      },
+      [`/api/mastery-paths/topics/${pathId}/review/hub`]: {
+        queue: [{
+          knowledge_point_id: pointId, knowledge_point_name: "One-sided limits", due: true,
+          module_id: chapterId, module_name: chapter.name, due_at: 1, has_study_brief: false,
+        }],
+        active_session: { ...binding, target_kp_id: pointId, queue_ids: [pointId], completed: {} },
+        archived_sessions: [], stats: { due_count: 1, mastered_count: 1 },
+      },
       [`/api/sessions/${sessionId}`]: {
         session_id: sessionId,
         preferences: {
           capability: "mastery_path",
           workspace_mode: "mastery_path",
           mastery_path_id: pathId,
-          mastery_session_mode: "study",
+          mastery_session_mode: mode,
+          ...(entry === "review" ? { mastery_review_target_id: pointId } : {}),
         },
         messages: sessionMessages,
       },
@@ -74,7 +96,21 @@ async function openSession(page: Page, sessionMessages = messages) {
     await route.fulfill({ json: fixtures[pathname] ?? {} });
   });
 
-  await page.goto(`/learning/mastery/${pathId}/sessions/${sessionId}`);
+  const suffix = entry === "review" ? "review" : entry === "chapter" ? `chapters/${chapterId}` : `sessions/${sessionId}`;
+  const workspace = entry === "legacy" ? "" : "?dt_workspace=";
+  await page.goto(`/learning/mastery/${pathId}/${suffix}${workspace}`);
+}
+
+for (const entry of ["review", "chapter"] as const) {
+  test(`an existing ${entry} conversation renders on its own route`, async ({ page }) => {
+    await openSession(page, messages.slice(0, 2), entry);
+
+    const response = page.locator('[data-chat-message-id="2"]');
+    const pageError = page.getByText("This page couldn’t load", { exact: true });
+    await expect(response.or(pageError).first()).toBeVisible();
+    await expect(pageError).toHaveCount(0);
+    await expect(response).toBeVisible();
+  });
 }
 
 test("a long learning transcript defers offscreen formulas without losing history or draft text", async ({ page }) => {

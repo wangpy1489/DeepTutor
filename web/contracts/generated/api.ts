@@ -4350,6 +4350,24 @@ export interface paths {
     readonly patch?: never;
     readonly trace?: never;
   };
+  readonly "/api/mastery-paths/topics/{path_id}/chapters/{module_id}/session": {
+    readonly parameters: {
+      readonly query?: never;
+      readonly header?: never;
+      readonly path?: never;
+      readonly cookie?: never;
+    };
+    /** Chapter Session */
+    readonly get: operations["chapter_session_api_mastery_paths_topics__path_id__chapters__module_id__session_get"];
+    readonly put?: never;
+    /** Open Chapter Session */
+    readonly post: operations["open_chapter_session_api_mastery_paths_topics__path_id__chapters__module_id__session_post"];
+    readonly delete?: never;
+    readonly options?: never;
+    readonly head?: never;
+    readonly patch?: never;
+    readonly trace?: never;
+  };
   readonly "/api/mastery-paths/topics/{path_id}/map": {
     readonly parameters: {
       readonly query?: never;
@@ -4360,6 +4378,40 @@ export interface paths {
     readonly get?: never;
     /** Edit Topic Map */
     readonly put: operations["edit_topic_map_api_mastery_paths_topics__path_id__map_put"];
+    readonly post?: never;
+    readonly delete?: never;
+    readonly options?: never;
+    readonly head?: never;
+    readonly patch?: never;
+    readonly trace?: never;
+  };
+  readonly "/api/mastery-paths/topics/{path_id}/objectives/{kp_id}/brief": {
+    readonly parameters: {
+      readonly query?: never;
+      readonly header?: never;
+      readonly path?: never;
+      readonly cookie?: never;
+    };
+    /** Get Study Brief */
+    readonly get: operations["get_study_brief_api_mastery_paths_topics__path_id__objectives__kp_id__brief_get"];
+    readonly put?: never;
+    readonly post?: never;
+    readonly delete?: never;
+    readonly options?: never;
+    readonly head?: never;
+    readonly patch?: never;
+    readonly trace?: never;
+  };
+  readonly "/api/mastery-paths/topics/{path_id}/objectives/{kp_id}/brief/notes": {
+    readonly parameters: {
+      readonly query?: never;
+      readonly header?: never;
+      readonly path?: never;
+      readonly cookie?: never;
+    };
+    readonly get?: never;
+    /** Save Study Brief Notes */
+    readonly put: operations["save_study_brief_notes_api_mastery_paths_topics__path_id__objectives__kp_id__brief_notes_put"];
     readonly post?: never;
     readonly delete?: never;
     readonly options?: never;
@@ -4421,6 +4473,74 @@ export interface paths {
      *     current target.
      */
     readonly put: operations["update_path_review_strategy_api_mastery_paths_topics__path_id__review_strategy_put"];
+    readonly post?: never;
+    readonly delete?: never;
+    readonly options?: never;
+    readonly head?: never;
+    readonly patch?: never;
+    readonly trace?: never;
+  };
+  readonly "/api/mastery-paths/topics/{path_id}/review/hub": {
+    readonly parameters: {
+      readonly query?: never;
+      readonly header?: never;
+      readonly path?: never;
+      readonly cookie?: never;
+    };
+    /** Review Hub */
+    readonly get: operations["review_hub_api_mastery_paths_topics__path_id__review_hub_get"];
+    readonly put?: never;
+    readonly post?: never;
+    readonly delete?: never;
+    readonly options?: never;
+    readonly head?: never;
+    readonly patch?: never;
+    readonly trace?: never;
+  };
+  readonly "/api/mastery-paths/topics/{path_id}/review/session": {
+    readonly parameters: {
+      readonly query?: never;
+      readonly header?: never;
+      readonly path?: never;
+      readonly cookie?: never;
+    };
+    readonly get?: never;
+    readonly put?: never;
+    /** Open Review Session */
+    readonly post: operations["open_review_session_api_mastery_paths_topics__path_id__review_session_post"];
+    readonly delete?: never;
+    readonly options?: never;
+    readonly head?: never;
+    readonly patch?: never;
+    readonly trace?: never;
+  };
+  readonly "/api/mastery-paths/topics/{path_id}/review/session/{session_id}/archive": {
+    readonly parameters: {
+      readonly query?: never;
+      readonly header?: never;
+      readonly path?: never;
+      readonly cookie?: never;
+    };
+    readonly get?: never;
+    readonly put?: never;
+    /** Archive Review Session */
+    readonly post: operations["archive_review_session_api_mastery_paths_topics__path_id__review_session__session_id__archive_post"];
+    readonly delete?: never;
+    readonly options?: never;
+    readonly head?: never;
+    readonly patch?: never;
+    readonly trace?: never;
+  };
+  readonly "/api/mastery-paths/topics/{path_id}/rubric-settings": {
+    readonly parameters: {
+      readonly query?: never;
+      readonly header?: never;
+      readonly path?: never;
+      readonly cookie?: never;
+    };
+    readonly get?: never;
+    /** Update Rubric Settings */
+    readonly put: operations["update_rubric_settings_api_mastery_paths_topics__path_id__rubric_settings_put"];
     readonly post?: never;
     readonly delete?: never;
     readonly options?: never;
@@ -15164,6 +15284,8 @@ export interface components {
     };
     /** LearnerOverrideRequest */
     readonly LearnerOverrideRequest: {
+      /** Chapter Id */
+      readonly chapter_id?: string | null;
       /** Mastered */
       readonly mastered: boolean;
       /**
@@ -16484,6 +16606,23 @@ export interface components {
       /** Revision */
       readonly revision: number;
     };
+    /** OpenChapterRequest */
+    readonly OpenChapterRequest: {
+      /** Previous Session Id */
+      readonly previous_session_id?: string | null;
+      /**
+       * Reopen
+       * @default false
+       */
+      readonly reopen: boolean;
+    };
+    /** OpenReviewRequest */
+    readonly OpenReviewRequest: {
+      /** Queue Ids */
+      readonly queue_ids?: readonly string[];
+      /** Target Kp Id */
+      readonly target_kp_id?: string | null;
+    };
     /** OrganizeNotesRequest */
     readonly OrganizeNotesRequest: {
       /** Material Ids */
@@ -17455,6 +17594,11 @@ export interface components {
       /** Session Key */
       readonly session_key: string;
     };
+    /** RubricSettingsRequest */
+    readonly RubricSettingsRequest: {
+      /** Quantitative Pass Streak */
+      readonly quantitative_pass_streak: number;
+    };
     /** RunStartRequest */
     readonly RunStartRequest: {
       /** Budget */
@@ -17850,6 +17994,11 @@ export interface components {
        * @default #2563eb
        */
       readonly todo: string;
+    };
+    /** StudyBriefNotesRequest */
+    readonly StudyBriefNotesRequest: {
+      /** Learner Notes */
+      readonly learner_notes: string;
     };
     /** SubagentMessageRequest */
     readonly SubagentMessageRequest: {
@@ -18401,6 +18550,11 @@ export interface components {
       readonly mastery_answer:
         components["schemas"]["MasteryCardAnswer"] | null;
       /**
+       * Mastery Module Id
+       * @default null
+       */
+      readonly mastery_module_id: string | null;
+      /**
        * Mastery Path Id
        * @default null
        */
@@ -18410,6 +18564,11 @@ export interface components {
        * @default false
        */
       readonly mastery_path_lease_managed: boolean;
+      /**
+       * Mastery Review Target Id
+       * @default null
+       */
+      readonly mastery_review_target_id: string | null;
       /**
        * Mastery Session Mode
        * @default null
@@ -19878,6 +20037,10 @@ export type SchemaNotebookReference =
 export type SchemaNoteGeneration = components["schemas"]["NoteGeneration"];
 export type SchemaOccurrence = components["schemas"]["Occurrence"];
 export type SchemaOccurrenceList = components["schemas"]["OccurrenceList"];
+export type SchemaOpenChapterRequest =
+  components["schemas"]["OpenChapterRequest"];
+export type SchemaOpenReviewRequest =
+  components["schemas"]["OpenReviewRequest"];
 export type SchemaOrganizeNotesRequest =
   components["schemas"]["OrganizeNotesRequest"];
 export type SchemaOutgoingAttachment =
@@ -19987,6 +20150,8 @@ export type SchemaReviewSuggestionRequest =
   components["schemas"]["ReviewSuggestionRequest"];
 export type SchemaRoundSummaryRequest =
   components["schemas"]["RoundSummaryRequest"];
+export type SchemaRubricSettingsRequest =
+  components["schemas"]["RubricSettingsRequest"];
 export type SchemaRunStartRequest = components["schemas"]["RunStartRequest"];
 export type SchemaRuntimeStatus = components["schemas"]["RuntimeStatus"];
 export type SchemaServerPayload = components["schemas"]["ServerPayload"];
@@ -20036,6 +20201,8 @@ export type SchemaSoulTemplateUpdateRequest =
 export type SchemaSoulUpdateBody = components["schemas"]["SoulUpdateBody"];
 export type SchemaStarterPrompt = components["schemas"]["StarterPrompt"];
 export type SchemaStatusColors = components["schemas"]["StatusColors"];
+export type SchemaStudyBriefNotesRequest =
+  components["schemas"]["StudyBriefNotesRequest"];
 export type SchemaSubagentMessageRequest =
   components["schemas"]["SubagentMessageRequest"];
 export type SchemaSubagentSettingsPayload =
@@ -29416,6 +29583,82 @@ export interface operations {
       };
     };
   };
+  readonly chapter_session_api_mastery_paths_topics__path_id__chapters__module_id__session_get: {
+    readonly parameters: {
+      readonly query?: never;
+      readonly header?: {
+        readonly Authorization?: string | null;
+      };
+      readonly path: {
+        readonly module_id: string;
+        readonly path_id: string;
+      };
+      readonly cookie?: {
+        readonly dt_token?: string | null;
+      };
+    };
+    readonly requestBody?: never;
+    readonly responses: {
+      /** @description Successful Response */
+      readonly 200: {
+        headers: {
+          readonly [name: string]: unknown;
+        };
+        content: {
+          readonly "application/json": unknown;
+        };
+      };
+      /** @description Validation Error */
+      readonly 422: {
+        headers: {
+          readonly [name: string]: unknown;
+        };
+        content: {
+          readonly "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  readonly open_chapter_session_api_mastery_paths_topics__path_id__chapters__module_id__session_post: {
+    readonly parameters: {
+      readonly query?: never;
+      readonly header?: {
+        readonly Authorization?: string | null;
+      };
+      readonly path: {
+        readonly module_id: string;
+        readonly path_id: string;
+      };
+      readonly cookie?: {
+        readonly dt_token?: string | null;
+      };
+    };
+    readonly requestBody: {
+      readonly content: {
+        readonly "application/json": components["schemas"]["OpenChapterRequest"];
+      };
+    };
+    readonly responses: {
+      /** @description Successful Response */
+      readonly 200: {
+        headers: {
+          readonly [name: string]: unknown;
+        };
+        content: {
+          readonly "application/json": unknown;
+        };
+      };
+      /** @description Validation Error */
+      readonly 422: {
+        headers: {
+          readonly [name: string]: unknown;
+        };
+        content: {
+          readonly "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
   readonly edit_topic_map_api_mastery_paths_topics__path_id__map_put: {
     readonly parameters: {
       readonly query?: never;
@@ -29432,6 +29675,82 @@ export interface operations {
     readonly requestBody: {
       readonly content: {
         readonly "application/json": components["schemas"]["EditTopicMapRequest"];
+      };
+    };
+    readonly responses: {
+      /** @description Successful Response */
+      readonly 200: {
+        headers: {
+          readonly [name: string]: unknown;
+        };
+        content: {
+          readonly "application/json": unknown;
+        };
+      };
+      /** @description Validation Error */
+      readonly 422: {
+        headers: {
+          readonly [name: string]: unknown;
+        };
+        content: {
+          readonly "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  readonly get_study_brief_api_mastery_paths_topics__path_id__objectives__kp_id__brief_get: {
+    readonly parameters: {
+      readonly query?: never;
+      readonly header?: {
+        readonly Authorization?: string | null;
+      };
+      readonly path: {
+        readonly kp_id: string;
+        readonly path_id: string;
+      };
+      readonly cookie?: {
+        readonly dt_token?: string | null;
+      };
+    };
+    readonly requestBody?: never;
+    readonly responses: {
+      /** @description Successful Response */
+      readonly 200: {
+        headers: {
+          readonly [name: string]: unknown;
+        };
+        content: {
+          readonly "application/json": unknown;
+        };
+      };
+      /** @description Validation Error */
+      readonly 422: {
+        headers: {
+          readonly [name: string]: unknown;
+        };
+        content: {
+          readonly "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  readonly save_study_brief_notes_api_mastery_paths_topics__path_id__objectives__kp_id__brief_notes_put: {
+    readonly parameters: {
+      readonly query?: never;
+      readonly header?: {
+        readonly Authorization?: string | null;
+      };
+      readonly path: {
+        readonly kp_id: string;
+        readonly path_id: string;
+      };
+      readonly cookie?: {
+        readonly dt_token?: string | null;
+      };
+    };
+    readonly requestBody: {
+      readonly content: {
+        readonly "application/json": components["schemas"]["StudyBriefNotesRequest"];
       };
     };
     readonly responses: {
@@ -29585,6 +29904,155 @@ export interface operations {
     readonly requestBody: {
       readonly content: {
         readonly "application/json": components["schemas"]["PathReviewStrategyRequest"];
+      };
+    };
+    readonly responses: {
+      /** @description Successful Response */
+      readonly 200: {
+        headers: {
+          readonly [name: string]: unknown;
+        };
+        content: {
+          readonly "application/json": unknown;
+        };
+      };
+      /** @description Validation Error */
+      readonly 422: {
+        headers: {
+          readonly [name: string]: unknown;
+        };
+        content: {
+          readonly "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  readonly review_hub_api_mastery_paths_topics__path_id__review_hub_get: {
+    readonly parameters: {
+      readonly query?: never;
+      readonly header?: {
+        readonly Authorization?: string | null;
+      };
+      readonly path: {
+        readonly path_id: string;
+      };
+      readonly cookie?: {
+        readonly dt_token?: string | null;
+      };
+    };
+    readonly requestBody?: never;
+    readonly responses: {
+      /** @description Successful Response */
+      readonly 200: {
+        headers: {
+          readonly [name: string]: unknown;
+        };
+        content: {
+          readonly "application/json": unknown;
+        };
+      };
+      /** @description Validation Error */
+      readonly 422: {
+        headers: {
+          readonly [name: string]: unknown;
+        };
+        content: {
+          readonly "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  readonly open_review_session_api_mastery_paths_topics__path_id__review_session_post: {
+    readonly parameters: {
+      readonly query?: never;
+      readonly header?: {
+        readonly Authorization?: string | null;
+      };
+      readonly path: {
+        readonly path_id: string;
+      };
+      readonly cookie?: {
+        readonly dt_token?: string | null;
+      };
+    };
+    readonly requestBody: {
+      readonly content: {
+        readonly "application/json": components["schemas"]["OpenReviewRequest"];
+      };
+    };
+    readonly responses: {
+      /** @description Successful Response */
+      readonly 200: {
+        headers: {
+          readonly [name: string]: unknown;
+        };
+        content: {
+          readonly "application/json": unknown;
+        };
+      };
+      /** @description Validation Error */
+      readonly 422: {
+        headers: {
+          readonly [name: string]: unknown;
+        };
+        content: {
+          readonly "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  readonly archive_review_session_api_mastery_paths_topics__path_id__review_session__session_id__archive_post: {
+    readonly parameters: {
+      readonly query?: never;
+      readonly header?: {
+        readonly Authorization?: string | null;
+      };
+      readonly path: {
+        readonly path_id: string;
+        readonly session_id: string;
+      };
+      readonly cookie?: {
+        readonly dt_token?: string | null;
+      };
+    };
+    readonly requestBody?: never;
+    readonly responses: {
+      /** @description Successful Response */
+      readonly 200: {
+        headers: {
+          readonly [name: string]: unknown;
+        };
+        content: {
+          readonly "application/json": unknown;
+        };
+      };
+      /** @description Validation Error */
+      readonly 422: {
+        headers: {
+          readonly [name: string]: unknown;
+        };
+        content: {
+          readonly "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  readonly update_rubric_settings_api_mastery_paths_topics__path_id__rubric_settings_put: {
+    readonly parameters: {
+      readonly query?: never;
+      readonly header?: {
+        readonly Authorization?: string | null;
+      };
+      readonly path: {
+        readonly path_id: string;
+      };
+      readonly cookie?: {
+        readonly dt_token?: string | null;
+      };
+    };
+    readonly requestBody: {
+      readonly content: {
+        readonly "application/json": components["schemas"]["RubricSettingsRequest"];
       };
     };
     readonly responses: {

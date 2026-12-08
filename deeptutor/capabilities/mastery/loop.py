@@ -200,6 +200,8 @@ class MasteryLoopCapability:
             # (and every CLI / SDK turn, which pass none) would be enforced as
             # a study session and lose tools it has always been able to call.
             updated["_mastery_session_mode"] = context.metadata.get("mastery_session_mode")
+            for field in ("mastery_session_role", "mastery_module_id", "mastery_review_target_id"):
+                updated[f"_{field}"] = context.metadata.get(field)
             updated["_session_id"] = str(context.session_id or "").strip()
             updated["_turn_id"] = str(context.metadata.get("turn_id") or "").strip()
             if tool_name == "mastery_profile":
@@ -306,15 +308,16 @@ class MasteryLoopCapability:
                 updated["_learner_message"] = context.user_message or ""
             if tool_name == "mastery_prepare_lesson":
                 updated["_language"] = context.language
-                from deeptutor.learning.policy import next_objective
+                from deeptutor.capabilities.mastery.scope import turn_step
                 from deeptutor.learning.storage import LearningStore
 
                 def bind_lesson(kp_id):
-                    progress = LearningStore().load(path_id)
+                    store = LearningStore()
+                    progress = store.load(path_id)
                     context.metadata["mastery_lesson_objective"] = {
                         "path_id": path_id,
                         "kp_id": kp_id,
-                        "policy_id": next_objective(progress).knowledge_point_id
+                        "policy_id": turn_step(store, progress, context).knowledge_point_id
                         if progress
                         else "",
                     }
@@ -383,7 +386,7 @@ class MasteryLoopCapability:
             or state.get("quiz_recovery_used")
         ):
             return None
-        from deeptutor.learning.policy import next_objective
+        from deeptutor.capabilities.mastery.scope import turn_step
         from deeptutor.learning.storage import LearningStore
 
         path_id = context.metadata.get("mastery_path_id")
@@ -402,8 +405,12 @@ class MasteryLoopCapability:
                 binding.get("policy_id"),
             )
             return None
-        progress = LearningStore().load(path_id)
-        if progress is None or next_objective(progress).knowledge_point_id != receipt["policy_id"]:
+        store = LearningStore()
+        progress = store.load(path_id)
+        if (
+            progress is None
+            or turn_step(store, progress, context).knowledge_point_id != receipt["policy_id"]
+        ):
             logger.warning(
                 "Settlement recovery receipt rejected: the path is gone or the "
                 "current objective advanced past %s.",
